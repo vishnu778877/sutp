@@ -1,0 +1,230 @@
+"""Internal normalized load -> official Truckstop `POST /loadmanagement/v2/load` payload.
+
+Property names/casing follow the documented request example exactly (note the documented mixed casing:
+`postasuserID`, `Dimensional`, `LoadActionAttributes`, `LoadLabel`). Nothing is sent that is not in the docs.
+Values that the docs do not define (stop `type` codes, loadActionId) come from the editable mapping config and are
+flagged UNVERIFIED in the README until confirmed against the live account.
+"""
+import copy
+import re
+from typing import Any
+import jsonschema
+from .reference import (COMMODITY_BY_ID, DEFAULT_COMMODITY_SYNONYMS, DEFAULT_EQUIPMENT_SYNONYMS, EQUIPMENT_BY_ID,
+                        EQUIPMENT_OPTIONS)
+
+DEFAULT_MAPPING = {
+    "equipment_synonyms": DEFAULT_EQUIPMENT_SYNONYMS,
+    "commodity_synonyms": DEFAULT_COMMODITY_SYNONYMS,
+    # Used only when the load has no commodity text at all. null => commodity mandatory (review).
+    "default_commodity_id": None,
+    "transportation_mode_id": 1,  # 1 = TL (Transportation Modes table)
+    "stop_type_ids": {"pickup": 1, "delivery": 2},  # docs show 1 and 2 in the example; confirm on your account
+    "load_action": {"loadActionId": "4", "loadActionOption": "PostOnly"},  # from the documented example
+    "default_pickup_window": {"early": "00:00", "late": "23:59"},  # used when a date has no times
+    "dimension_unit": "feet",  # values are sent as-is in this unit; docs do not state units - confirm
+    "default_currency": "USD",
+    "send_load_label": True,
+    "option_keywords": {"hazmat": 2, "tarp": 1, "tarped": 1, "team": 5, "expedited": 11, "pallet exchange": 3},
+}
+
+# JSON Schema for the request body, derived from the documented example/structure.
+PAYLOAD_SCHEMA = {
+    "type": "object",
+    "required": ["equipmentAttributes", "commodityId", "loadStops"],
+    "additionalProperties": False,
+    "properties": {
+        "postasuserID": {"type": "string"},
+        "equipmentAttributes": {
+            "type": "object", "required": ["equipmentTypeId", "transportationModeId"], "additionalProperties": False,
+            "properties": {
+                "equipmentTypeId": {"type": "integer"},
+                "equipmentOptions": {"type": "array", "items": {"type": "integer"}},
+                "transportationModeId": {"type": "integer"},
+                "otherEquipmentNeeds": {"type": "string"},
+            }},
+        "commodityId": {"type": "integer"},
+        "freightClassId": {"type": "integer"},
+        "loadStops": {
+            "type": "array", "minItems": 2, "maxItems": 20,
+            "items": {
+                "type": "object", "required": ["type", "sequence", "earlyDateTime", "lateDateTime", "location"],
+                "additionalProperties": False,
+                "properties": {
+                    "type": {"type": "integer"}, "sequence": {"type": "integer", "minimum": 1},
+                    "earlyDateTime": {"type": "string"}, "lateDateTime": {"type": "string"},
+                    "location": {
+                        "type": "object", "required": ["city", "state", "countryCode"], "additionalProperties": False,
+                        "properties": {k: {"type": "string"} for k in
+                                       ("locationName", "city", "state", "streetAddress1", "streetAddress2", "countryCode", "postalCode")}},
+                    "contactName": {"type": "string"}, "contactPhone": {"type": "string"},
+                    "stopNotes": {"type": "string"}, "referenceNumbers": {"type": "array", "items": {"type": "string"}},
+                }}},
+        "note": {"type": "string"},
+        "loadNumber": {"type": "string"},
+        "loadTrackingRequired": {"type": "boolean"},
+        "rateAttributes": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"postedAllInRate": {
+                "type": "object", "required": ["amount", "currencyCode"], "additionalProperties": False,
+                "properties": {"amount": {"type": "number", "minimum": 0}, "currencyCode": {"type": "string"}}}}},
+        "Dimensional": {"type": "object", "additionalProperties": False,
+                        "properties": {k: {"type": "number", "minimum": 0} for k in
+                                       ("length", "width", "height", "weight", "palletCount", "pieceCount", "cube")}},
+        "LoadActionAttributes": {"type": "object", "required": ["loadActionId", "loadActionOption"],
+                                 "additionalProperties": False,
+                                 "properties": {"loadActionId": {"type": "string"}, "loadActionOption": {"type": "string"}}},
+        "LoadLabel": {"type": "string"},
+        "tenderNotes": {"type": "string"},
+        "loadReferenceNumbers": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def merged_mapping(cfg: dict | None) -> dict:
+    out = copy.deepcopy(DEFAULT_MAPPING)
+    for k, v in (cfg or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = {**out[k], **v}
+        else:
+            out[k] = v
+    return out
+
+
+def _clean(s: str | None) -> str:
+    return re.sub(r"[^a-z0-9 /'-]", "", (s or "").lower()).strip()
+
+
+def map_equipment(text: str | None, mapping: dict) -> int | None:
+    """Text -> official equipmentTypeId; matches a synonym, an official code, or an official description."""
+    t = _clean(text)
+    if not t:
+        return None
+    syn = {k.lower(): v for k, v in mapping["equipment_synonyms"].items()}
+    if t in syn:
+        return syn[t]
+    for i, code, desc in ((i, c, d) for i, c, d in ((i, *EQUIPMENT_BY_ID[i]) for i in EQUIPMENT_BY_ID)):
+        if t == code.lower() or t == _clean(desc):
+            return i
+    return None
+
+
+def map_commodity(text: str | None, mapping: dict) -> int | None:
+    t = _clean(text)
+    if not t:
+        return mapping.get("default_commodity_id")
+    syn = {k.lower(): v for k, v in mapping["commodity_synonyms"].items()}
+    if t in syn:
+        return syn[t]
+    for i, name in COMMODITY_BY_ID.items():
+        if t == _clean(name):
+            return i
+    return None
+
+
+def map_options(*texts: str | None, mapping: dict) -> list[int]:
+    blob = " ".join(_clean(t) for t in texts if t)
+    ids = []
+    for kw, oid in mapping["option_keywords"].items():
+        if re.search(rf"\b{re.escape(kw)}\b", blob) and oid not in ids:
+            ids.append(oid)
+    return ids
+
+
+def _dt(date: str, t: str) -> str:
+    return f"{date}T{t}:00"
+
+
+def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None, post_as_user_id: str | None = None
+                  ) -> tuple[dict | None, list[dict]]:
+    """Returns (payload|None, issues). Issues are `unmapped` / `missing` problems preventing a faithful payload."""
+    m = merged_mapping(mapping_cfg)
+    issues: list[dict] = []
+
+    def issue(code, field, msg, kind="unmapped"):
+        issues.append({"code": code, "kind": kind, "severity": "error", "field": field, "message": msg})
+
+    eq_id = map_equipment(flat.get("equipment_type"), m)
+    if eq_id is None:
+        issue("equipment_unmapped", "equipment_type",
+              f"Equipment '{flat.get('equipment_type')}' is not mapped to a supported Truckstop equipment type ID.")
+    com_id = map_commodity(flat.get("commodity"), m)
+    if com_id is None:
+        if flat.get("commodity"):
+            issue("commodity_unmapped", "commodity",
+                  f"Commodity '{flat.get('commodity')}' is not mapped to a supported Truckstop commodity ID.")
+        else:
+            issue("commodity_missing", "commodity",
+                  "Truckstop requires a commodity ID; none was found and no default commodity is configured.", "missing")
+    if issues:
+        return None, issues
+
+    p_date, d_date = flat.get("pickup_date"), flat.get("delivery_date")
+    win = m["default_pickup_window"]
+    p_early = flat.get("pickup_early_time") or win["early"]
+    p_late = flat.get("pickup_late_time") or flat.get("pickup_early_time") or win["late"]
+    stops = []
+    for seq, kind, date, early, late in (
+        (1, "pickup", p_date, p_early, p_late),
+        (2, "delivery", d_date or p_date, flat.get("delivery_early_time") or win["early"],
+         flat.get("delivery_late_time") or flat.get("delivery_early_time") or win["late"]),
+    ):
+        pre = kind + "_"
+        loc: dict[str, Any] = {"city": flat.get(pre + "city"), "state": flat.get(pre + "state"),
+                               "countryCode": flat.get(pre + "country") or "US"}
+        for k, src in (("locationName", "company"), ("streetAddress1", "address"), ("postalCode", "zip")):
+            if flat.get(pre + src):
+                loc[k] = flat[pre + src]
+        stop: dict[str, Any] = {"type": m["stop_type_ids"][kind], "sequence": seq,
+                                "earlyDateTime": _dt(date, early) if date else None,
+                                "lateDateTime": _dt(date, late) if date else None, "location": loc}
+        if flat.get(pre + "contact_name"):
+            stop["contactName"] = flat[pre + "contact_name"]
+        if flat.get(pre + "contact_phone"):
+            stop["contactPhone"] = flat[pre + "contact_phone"]
+        if flat.get(pre + "reference"):
+            stop["referenceNumbers"] = [str(flat[pre + "reference"])]
+        stops.append(stop)
+
+    eq_attr: dict[str, Any] = {"equipmentTypeId": eq_id, "transportationModeId": m["transportation_mode_id"]}
+    opts = map_options(flat.get("equipment_requirements"), flat.get("special_instructions"), mapping=m)
+    if opts:
+        eq_attr["equipmentOptions"] = opts
+    if flat.get("equipment_requirements"):
+        eq_attr["otherEquipmentNeeds"] = str(flat["equipment_requirements"])[:500]
+
+    payload: dict[str, Any] = {"equipmentAttributes": eq_attr, "commodityId": com_id, "loadStops": stops,
+                               "loadNumber": internal_load_id,
+                               "LoadActionAttributes": dict(m["load_action"])}
+    if post_as_user_id:
+        payload["postasuserID"] = post_as_user_id
+    rate = flat.get("all_in_rate") if flat.get("all_in_rate") is not None else flat.get("rate")
+    if rate is not None:
+        payload["rateAttributes"] = {"postedAllInRate": {"amount": float(rate),
+                                                         "currencyCode": flat.get("currency") or m["default_currency"]}}
+    dim = {}
+    for src, dst in (("weight", "weight"), ("length", "length"), ("width", "width"), ("height", "height"),
+                     ("pallet_count", "palletCount"), ("piece_count", "pieceCount")):
+        if flat.get(src) is not None:
+            dim[dst] = float(flat[src])
+    if dim:
+        payload["Dimensional"] = dim
+    notes = "\n".join(x for x in (flat.get("load_notes"), flat.get("special_instructions")) if x)
+    if notes:
+        payload["note"] = notes[:1000]
+    if flat.get("customer_load_reference"):
+        payload["loadReferenceNumbers"] = [str(flat["customer_load_reference"])]
+        if m.get("send_load_label"):
+            payload["LoadLabel"] = str(flat["customer_load_reference"])[:50]
+    if flat.get("rate_notes"):
+        payload["tenderNotes"] = str(flat["rate_notes"])[:1000]
+    return payload, []
+
+
+def validate_payload(payload: dict) -> list[dict]:
+    """Validate against the documented structure. Returns issues (empty if valid)."""
+    out = []
+    for e in sorted(jsonschema.Draft202012Validator(PAYLOAD_SCHEMA).iter_errors(payload), key=lambda e: list(e.path)):
+        path = ".".join(str(x) for x in e.path) or "(root)"
+        out.append({"code": "payload_schema", "kind": "invalid", "severity": "error", "field": None,
+                    "message": f"Truckstop payload invalid at {path}: {e.message}"})
+    return out

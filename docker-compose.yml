@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: automate
+      POSTGRES_PASSWORD: automate
+      POSTGRES_DB: automate
+    ports: ["55433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U automate"]
+      interval: 5s
+      retries: 10
+  api:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://automate:automate@db:5432/automate
+    depends_on: { db: { condition: service_healthy } }
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    ports: ["8000:8000"]
+    volumes: [attachments:/data/attachments]
+  worker:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://automate:automate@db:5432/automate
+    depends_on: { db: { condition: service_healthy } }
+    command: python -m app.worker
+    volumes: [attachments:/data/attachments]
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://api:8000
+    depends_on: [api]
+    ports: ["3000:3000"]
+volumes:
+  pgdata:
+  attachments:

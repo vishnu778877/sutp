@@ -1,0 +1,509 @@
+"""Automation orchestrator: message processing -> extraction -> validation -> automatic posting -> retries/reconciliation.
+
+Posting is split into three phases so no DB transaction is held during the HTTP call and so concurrent workers can never
+post the same load twice:
+  1. lock the load row, verify status, move to POSTING_IN_PROGRESS, record an attempt (commit)
+  2. call Truckstop (no transaction open)
+  3. lock again, record the outcome (commit)
+"""
+import logging
+import uuid
+from datetime import date, timedelta
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from ..db import session_scope
+from ..fields import FIELD_KEYS, LoadStatus as S
+from ..models import (GmailAttachment, GmailMessage, Load, LoadExtractionResult, LoadValidationResult,
+                      TruckstopIntegration, TruckstopPostedLoad, TruckstopPostingAttempt, utcnow)
+from ..state_machine import transition
+from . import ai, documents
+from .activity import log_activity, notify
+from .duplicates import check_duplicate
+from .jobs import enqueue
+from .llm.factory import NoLLMConfigured, active_llm
+from .llm.providers import LLMError
+from .load_repo import (apply_flat, compute_fingerprint, field_meta, load_by_id, new_load, set_field_source, to_flat)
+from .normalization import resolve_candidates
+from .rules import get_rules
+from .truckstop import service as ts_service
+from .truckstop.client import (TruckstopAuthError, TruckstopRejected, TruckstopRetryable, TruckstopUncertain, TruckstopError)
+from .validation import validate_load
+
+log = logging.getLogger(__name__)
+RETRY_DELAYS = [60, 300, 900, 1800, 3600]
+
+
+class JobDeferred(Exception):
+    """Handler asks the worker to run this job again later without consuming an attempt."""
+
+    def __init__(self, delay: float, reason: str = ""):
+        super().__init__(reason)
+        self.delay = delay
+
+
+# =============================================================== message processing
+def process_message(db: Session, message_id) -> dict:
+    msg = db.scalar(select(GmailMessage).where(GmailMessage.id == message_id).with_for_update())
+    if msg is None or msg.status in ("PROCESSED", "IGNORED"):
+        return {"skipped": True}
+    org_id = msg.org_id
+    rules = get_rules(db, org_id)
+    if not rules.get("auto_extraction_enabled", True):
+        raise JobDeferred(900, "automatic extraction disabled")
+    try:
+        llm, llm_cfg = active_llm(db, org_id)
+    except NoLLMConfigured as e:
+        notify(db, org_id, "integration", "AI provider not configured", str(e), dedupe_key="no_llm")
+        raise JobDeferred(600, str(e))
+    msg.status = "PROCESSING"
+
+    # attachments -> text
+    docs = [{"id": "email_body", "text": msg.body_text[:documents.MAX_TEXT_CHARS]}]
+    for att in msg.attachments:
+        if att.extraction_status == "PENDING" and att.storage_key:
+            try:
+                att.extracted_text = documents.extract_text(att.filename, documents.get_storage().get(att.storage_key))
+                att.extraction_status = "DONE"
+            except Exception as e:
+                att.extraction_status, att.extraction_error = "FAILED", str(e)[:500]
+        if att.extraction_status == "DONE" and att.extracted_text:
+            docs.append({"id": f"attachment:{att.filename}", "text": att.extracted_text})
+    failed_atts = [a.filename for a in msg.attachments if a.extraction_status == "FAILED"]
+
+    received = msg.received_at.isoformat()
+    cls, cres = ai.classify_email(llm, subject=msg.subject, sender=msg.sender, received=received, body=msg.body_text,
+                                  attachment_names=[a.filename for a in msg.attachments])
+    msg.classification = cls.category
+    msg.classification_meta = {"confidence": cls.confidence, "reasoning": cls.reasoning, "is_freight": cls.is_freight_related,
+                               "refers_to": cls.refers_to_customer_reference, "forward_or_reply": cls.is_forward_or_reply}
+    log_activity(db, org_id, "email_classified", "email", str(msg.id), f"'{msg.subject[:80]}' -> {cls.category}",
+                 meta={"confidence": cls.confidence})
+
+    if cls.category in ("NON_LOAD_EMAIL", "GENERAL_FREIGHT_COMMUNICATION") or not cls.is_freight_related:
+        msg.status = "IGNORED"
+        return {"classification": cls.category, "loads": 0}
+    if cls.category in ("LOAD_CANCELLATION", "RATE_CONFIRMATION"):
+        _handle_event_email(db, msg, cls)
+        msg.status = "PROCESSED"
+        return {"classification": cls.category, "loads": 0}
+    if cls.category == "LOAD_UPDATE":
+        existing = _find_existing_loads(db, msg, cls)
+        if existing:
+            _handle_event_email(db, msg, cls, existing)
+            msg.status = "PROCESSED"
+            return {"classification": cls.category, "loads": 0, "matched": [l.internal_load_id for l in existing]}
+
+    # extraction
+    if cls.category == "UNKNOWN_NEEDS_REVIEW":
+        ext, eres, dropped = ai.Extraction(), None, []
+    else:
+        ext, eres, dropped = ai.extract_loads(llm, subject=msg.subject, sender=msg.sender, received=received, docs=docs)
+    created = []
+    loads_data = ext.loads or [ai.ExtractedLoad()]  # never lose a freight email silently
+    for idx, ld in enumerate(loads_data):
+        created.append(_create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, empty=not ext.loads,
+                                                    llm_cfg=llm_cfg, raw=eres.data if eres else {}, dropped=dropped,
+                                                    usage=eres.usage if eres else {}))
+    msg.status = "PROCESSED"
+    for load in created:
+        enqueue(db, "validate_load", {"load_id": str(load.id)}, org_id=org_id, dedupe_key=f"validate:{load.id}")
+    return {"classification": cls.category, "loads": len(created)}
+
+
+def _find_existing_loads(db, msg, cls) -> list[Load]:
+    q = select(Load).where(Load.org_id == msg.org_id)
+    ids = select(GmailMessage.id).where(GmailMessage.org_id == msg.org_id, GmailMessage.gmail_thread_id == msg.gmail_thread_id,
+                                        GmailMessage.id != msg.id)
+    res = list(db.scalars(q.where(Load.message_id.in_(ids))))
+    ref = cls.refers_to_customer_reference
+    if not res and ref:
+        res = list(db.scalars(q.where(Load.customer_load_reference == ref)))
+    return res
+
+
+def _handle_event_email(db, msg, cls, loads: list[Load] | None = None) -> None:
+    loads = loads or _find_existing_loads(db, msg, cls)
+    ids = ", ".join(l.internal_load_id for l in loads) or "no matching load found"
+    kind_txt = {"LOAD_CANCELLATION": "cancellation", "LOAD_UPDATE": "update", "RATE_CONFIRMATION": "rate confirmation"}[cls.category]
+    text = f"Received a load {kind_txt} email '{msg.subject[:80]}' ({ids}). Truckstop postings are not changed automatically."
+    log_activity(db, msg.org_id, "email_event", "email", str(msg.id), text)
+    if cls.category != "RATE_CONFIRMATION":
+        notify(db, msg.org_id, "review", f"Load {kind_txt} received", text, load_id=loads[0].id if loads else None,
+               dedupe_key=f"event:{msg.id}")
+
+
+def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, llm_cfg, raw, dropped, usage) -> Load:
+    existing = db.scalar(select(Load).where(Load.org_id == msg.org_id, Load.message_id == msg.id, Load.load_index == idx))
+    if existing:  # job retry after partial failure
+        return existing
+    load = new_load(db, msg.org_id, msg.id, idx)
+    transition(db, load, S.PROCESSING)
+    ref = msg.received_at.date()
+    flat, notes = {}, []
+    for key in FIELD_KEYS:
+        cands = [c.model_dump() for c in ld.fields.get(key, [])]
+        r = resolve_candidates(key, cands, ref)
+        if not cands:
+            continue
+        flat[key] = r["value"]
+        cand_list = r["candidates"]
+        set_field_source(db, load, key, value=r["value"], source=r["source"], confidence=r["confidence"],
+                         evidence=r["evidence"], conflict=r["conflict"], candidates=cand_list)
+    apply_flat(db, load, flat)
+    db.add(LoadExtractionResult(org_id=msg.org_id, message_id=msg.id, load_id=load.id, provider=llm_cfg.provider,
+                                model=llm_cfg.model, usage=usage,
+                                raw_response={"load": ld.model_dump(), "dropped": dropped, "full": raw if idx == 0 else None}))
+    load.extraction_status = "COMPLETED" if not empty else "FAILED"
+    load.fingerprint = compute_fingerprint(to_flat(load))
+    transition(db, load, S.EXTRACTION_COMPLETED)
+    extra = []
+    if empty:
+        extra.append({"code": "no_extraction", "kind": "extraction", "severity": "error", "field": None,
+                      "message": "The email looks freight-related but no load details could be extracted. Enter the details manually."
+                      if cls.category != "UNKNOWN_NEEDS_REVIEW" else
+                      "The AI could not classify this email with confidence. Review the email and enter load details if it is a load."})
+    for fn in failed_atts:
+        extra.append({"code": "attachment_failed", "kind": "extraction", "severity": "warning", "field": None,
+                      "message": f"Attachment '{fn}' could not be read; its data was not used."})
+    if extra:  # persisted so the (separate) validation job can carry extraction-stage issues forward
+        _save_validation(db, load, False, extra)
+    return load
+
+
+# =============================================================== validation
+def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
+    """Validate a load and move it to READY_TO_POST / NEEDS_HUMAN_REVIEW / DUPLICATE_DETECTED. Never posts."""
+    load = db.scalar(select(Load).where(Load.id == load_id).with_for_update())
+    if load is None:
+        raise LookupError("load not found")
+    if load.status in (S.POSTED_SUCCESSFULLY, S.POSTING_IN_PROGRESS):
+        return load
+    if load.status != S.VALIDATION_IN_PROGRESS:
+        transition(db, load, S.VALIDATION_IN_PROGRESS, actor=actor)
+    rules = get_rules(db, load.org_id)
+    integ = ts_service.get_integration(db, load.org_id)
+    load.fingerprint = compute_fingerprint(to_flat(load))
+    outcome = validate_load(db, load, rules, integ.mapping_config if integ else None,
+                            post_as_user_id=integ.post_as_user_id if integ else None)
+    issues = list(outcome.issues)
+    prev = latest_validation(db, load)
+    prev_extra = [i for i in (prev.issues if prev else []) if i.get("kind") == "extraction"]
+    if load.extraction_status == "FAILED":
+        prev_extra = prev_extra or [{"code": "no_extraction", "kind": "extraction", "severity": "error", "field": None,
+                                     "message": "No load details were extracted; enter them manually."}]
+        if to_flat(load).get("pickup_city") is None:
+            issues.extend(prev_extra)
+    else:
+        issues.extend(x for x in prev_extra if x["severity"] != "error")
+
+    dup = check_duplicate(db, load, rules)
+    if dup.kind == "exact" and not load.duplicate_confirmed:
+        load.duplicate_of_id = dup.other.id
+        _save_validation(db, load, False, issues + [{"code": "duplicate", "kind": "duplicate", "severity": "error", "field": None,
+                                                     "message": dup.reason}])
+        transition(db, load, S.DUPLICATE_DETECTED, actor=actor, reason=dup.reason)
+        notify(db, load.org_id, "duplicate", "Duplicate load detected", f"{load.internal_load_id}: {dup.reason}", load_id=load.id)
+        return load
+    if dup.kind == "uncertain" and not load.duplicate_confirmed:
+        issues.append({"code": "possible_duplicate", "kind": "duplicate", "severity": "error", "field": None, "message": dup.reason})
+
+    valid = not any(i["severity"] == "error" for i in issues)
+    _save_validation(db, load, valid, issues, outcome.payload if valid else None)
+    if valid:
+        transition(db, load, S.READY_TO_POST, actor=actor)
+    else:
+        transition(db, load, S.NEEDS_HUMAN_REVIEW, actor=actor, reason=issues_summary(issues))
+        notify(db, load.org_id, "review", "Load needs human review", f"{load.internal_load_id}: {issues_summary(issues)}",
+               load_id=load.id, dedupe_key=f"review:{load.id}")
+    return load
+
+
+def issues_summary(issues: list[dict], n: int = 3) -> str:
+    errs = [i["message"] for i in issues if i["severity"] == "error"]
+    return "; ".join(errs[:n]) + (f" (+{len(errs) - n} more)" if len(errs) > n else "")
+
+
+def _save_validation(db, load, valid, issues, payload=None) -> None:
+    db.add(LoadValidationResult(org_id=load.org_id, load_id=load.id, is_valid=valid, issues=issues, payload_snapshot=payload))
+
+
+def latest_validation(db: Session, load: Load) -> LoadValidationResult | None:
+    return db.scalar(select(LoadValidationResult).where(LoadValidationResult.load_id == load.id)
+                     .order_by(LoadValidationResult.created_at.desc()).limit(1))
+
+
+# =============================================================== posting
+def _posting_allowed(db, load) -> tuple[bool, str]:
+    rules = get_rules(db, load.org_id)
+    if not rules.get("auto_posting_enabled", True):
+        return False, "automatic posting is disabled globally"
+    if not ts_service.is_configured(ts_service.get_integration(db, load.org_id)) and ts_service._client_override is None:
+        return False, "Truckstop integration is not configured"
+    return True, ""
+
+
+def post_load(org_id, load_id, *, retry_attempt: bool = False) -> str:
+    """Post one load. Safe to call concurrently / repeatedly. Returns the resulting status."""
+    # ---- phase 1
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        if load is None:
+            return "MISSING"
+        if load.status not in (S.READY_TO_POST, S.RETRY_PENDING):
+            return load.status
+        if db.scalar(select(TruckstopPostedLoad.id).where(TruckstopPostedLoad.load_id == load.id,
+                                                         TruckstopPostedLoad.deleted_at.is_(None))):
+            transition(db, load, S.POSTED_SUCCESSFULLY, reason="already posted")
+            return load.status
+        ok, why = _posting_allowed(db, load)
+        if not ok:
+            if load.status == S.READY_TO_POST:
+                log_activity(db, load.org_id, "post_deferred", "load", str(load.id), f"{load.internal_load_id}: not posted - {why}")
+            return load.status
+        last = db.scalar(select(TruckstopPostingAttempt).where(TruckstopPostingAttempt.load_id == load.id)
+                         .order_by(TruckstopPostingAttempt.attempt_no.desc()).limit(1))
+        needs_reconcile = last is not None and last.status in ("UNCERTAIN", "STARTED")
+    if needs_reconcile:
+        res = reconcile_load(org_id, load_id)
+        if res != "NOT_FOUND":
+            return res
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        if load.status not in (S.READY_TO_POST, S.RETRY_PENDING):
+            return load.status
+        # re-validate against current data right before posting (edits, rule changes)
+        rules = get_rules(db, load.org_id)
+        integ = ts_service.get_integration(db, load.org_id)
+        outcome = validate_load(db, load, rules, integ.mapping_config if integ else None,
+                                post_as_user_id=integ.post_as_user_id if integ else None)
+        if not outcome.is_valid or outcome.payload is None:
+            _save_validation(db, load, False, outcome.issues)
+            if load.status == S.RETRY_PENDING:
+                transition(db, load, S.VALIDATION_IN_PROGRESS)
+                transition(db, load, S.NEEDS_HUMAN_REVIEW, reason=issues_summary(outcome.issues))
+            else:
+                transition(db, load, S.NEEDS_HUMAN_REVIEW, reason=issues_summary(outcome.issues))
+            notify(db, load.org_id, "review", "Load needs human review", f"{load.internal_load_id}: {issues_summary(outcome.issues)}",
+                   load_id=load.id, dedupe_key=f"review:{load.id}")
+            return load.status
+        payload = outcome.payload
+        attempt_no = (db.scalar(select(func.max(TruckstopPostingAttempt.attempt_no)).where(
+            TruckstopPostingAttempt.load_id == load.id)) or 0) + 1
+        transition(db, load, S.POSTING_IN_PROGRESS)
+        att = TruckstopPostingAttempt(org_id=load.org_id, load_id=load.id, attempt_no=attempt_no, status="STARTED")
+        db.add(att)
+        db.flush()
+        attempt_id, internal_id = att.id, load.internal_load_id
+        client = ts_service.get_client(db, load.org_id)
+    # ---- phase 2: network call, no open transaction
+    outcome_kind, http_status, result, err = "ok", None, None, None
+    try:
+        result = client.create_load(payload, load_id=load_id)
+        http_status = result.status
+    except TruckstopAuthError as e:
+        outcome_kind, http_status, err = "auth", e.status, str(e)
+    except TruckstopRejected as e:
+        outcome_kind, http_status, err = "rejected", e.status, f"{e} {e.body or ''}"
+    except TruckstopRetryable as e:
+        outcome_kind, http_status, err = "retry", e.status, str(e)
+    except TruckstopUncertain as e:
+        outcome_kind, http_status, err = "uncertain", e.status, str(e)
+    except Exception as e:  # unknown failure after a send attempt => treat as uncertain, never blind-retry
+        log.exception("unexpected posting error")
+        outcome_kind, err = "uncertain", f"unexpected error: {e}"
+    # ---- phase 3
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        att = db.get(TruckstopPostingAttempt, attempt_id)
+        att.http_status, att.finished_at = http_status, utcnow()
+        rules = get_rules(db, load.org_id)
+        if outcome_kind == "ok":
+            ts_id = (result.body or {}).get("loadId") if isinstance(result.body, dict) else None
+            if not ts_id:
+                loc = result.headers.get("Location") or result.headers.get("location") or ""
+                ts_id = loc.rstrip("/").split("/")[-1] if "loadid" in loc.lower() or "/load/" in loc.lower() else None
+            if not ts_id:
+                att.status, att.error_message = "UNCERTAIN", "201 without a load id"
+                _schedule_retry(db, load, rules, att, "201 response without a load id; reconciling")
+                return load.status
+            _record_posted(db, load, ts_id, payload, result.body or {}, reconciled=False)
+            att.status = "SUCCEEDED"
+            return load.status
+        att.error_message = (err or "")[:2000]
+        if outcome_kind == "rejected":
+            att.status = "FAILED"
+            transition(db, load, S.POSTING_FAILED, reason=f"Truckstop rejected the load (HTTP {http_status})")
+            notify(db, load.org_id, "failed", "Truckstop rejected a load", f"{internal_id}: {err}"[:500], load_id=load.id)
+        elif outcome_kind in ("retry", "auth"):
+            att.status = "RETRYABLE"
+            if outcome_kind == "auth":
+                notify(db, load.org_id, "truckstop_auth", "Truckstop authentication failure", err or "", dedupe_key="ts_auth")
+            _schedule_retry(db, load, rules, att, err or "")
+        else:  # uncertain
+            att.status = "UNCERTAIN"
+            _schedule_retry(db, load, rules, att, err or "")
+        return load.status
+
+
+def _schedule_retry(db, load, rules, att, reason: str) -> None:
+    max_retries = int(rules.get("max_post_retries", 5))
+    load.retry_count += 1
+    if load.retry_count > max_retries:
+        transition(db, load, S.POSTING_FAILED, reason=f"gave up after {max_retries} retries: {reason}")
+        notify(db, load.org_id, "failed", "Posting failed", f"{load.internal_load_id}: {reason}"[:500], load_id=load.id)
+        return
+    delay = RETRY_DELAYS[min(load.retry_count - 1, len(RETRY_DELAYS) - 1)]
+    load.next_retry_at = utcnow() + timedelta(seconds=delay)
+    att.retry_at = load.next_retry_at
+    transition(db, load, S.RETRY_PENDING, reason=reason[:200])
+    enqueue(db, "post_load", {"load_id": str(load.id), "retry": True}, org_id=load.org_id, delay_seconds=delay,
+            dedupe_key=f"post:{load.id}")
+
+
+def _record_posted(db, load, ts_id: str, payload: dict, response: dict, *, reconciled: bool) -> None:
+    try:
+        with db.begin_nested():
+            db.add(TruckstopPostedLoad(org_id=load.org_id, load_id=load.id, truckstop_load_id=str(ts_id),
+                                       state=((response.get("loadState") or {}).get("loadStateDescription")
+                                              if isinstance(response, dict) else None),
+                                       payload=payload, response=response, reconciled=reconciled))
+            db.flush()
+    except IntegrityError:
+        pass  # already recorded (unique load_id) - never double count
+    load.posted_at = utcnow()
+    load.next_retry_at = None
+    transition(db, load, S.POSTED_SUCCESSFULLY, reason="reconciled with Truckstop" if reconciled else "")
+    log_activity(db, load.org_id, "load_posted", "load", str(load.id), f"{load.internal_load_id} posted to Truckstop ({ts_id})",
+                 meta={"truckstop_load_id": str(ts_id), "reconciled": reconciled})
+    notify(db, load.org_id, "posted", "Load posted to Truckstop", f"{load.internal_load_id} -> {ts_id}", load_id=load.id)
+
+
+def reconcile_load(org_id, load_id) -> str:
+    """After an uncertain create: ask Truckstop whether the load exists (documented search) before any retry.
+    Returns POSTED_SUCCESSFULLY | NOT_FOUND | UNKNOWN (search itself failed -> stay in RETRY_PENDING)."""
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id)
+        client = ts_service.get_client(db, org_id)
+        number = load.internal_load_id
+    try:
+        found = client.find_load_by_number(number)
+    except TruckstopError as e:
+        with session_scope() as db:
+            load = load_by_id(db, org_id, load_id, for_update=True)
+            log_activity(db, org_id, "reconcile_failed", "load", str(load_id), f"{number}: could not reconcile ({e}); will retry later")
+            enqueue(db, "post_load", {"load_id": str(load_id), "retry": True}, org_id=org_id, delay_seconds=300,
+                    dedupe_key=f"post:{load_id}")
+        return "UNKNOWN"
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        last = db.scalar(select(TruckstopPostingAttempt).where(TruckstopPostingAttempt.load_id == load.id)
+                         .order_by(TruckstopPostingAttempt.attempt_no.desc()).limit(1))
+        if found:
+            ts_id = found.get("loadId") or found.get("id")
+            if load.status == S.READY_TO_POST:
+                transition(db, load, S.POSTING_IN_PROGRESS)
+            if load.status == S.POSTING_IN_PROGRESS or load.status == S.RETRY_PENDING:
+                _record_posted(db, load, ts_id, {}, found, reconciled=True)
+            if last:
+                last.status = "RECONCILED_POSTED"
+            return load.status
+        if last and last.status in ("UNCERTAIN", "STARTED"):
+            last.status = "FAILED"
+            last.error_message = (last.error_message or "") + " | reconciled: not found on Truckstop"
+        if load.status == S.POSTING_IN_PROGRESS:
+            transition(db, load, S.RETRY_PENDING, reason="reconciled: not found, safe to retry")
+    return "NOT_FOUND"
+
+
+def recover_stuck_posts(db: Session) -> int:
+    """Worker crash between phase 1 and 3 leaves POSTING_IN_PROGRESS. Mark attempt UNCERTAIN so we reconcile first."""
+    n = 0
+    cutoff = utcnow() - timedelta(minutes=10)
+    for load in db.scalars(select(Load).where(Load.status == S.POSTING_IN_PROGRESS, Load.updated_at < cutoff)
+                           .with_for_update(skip_locked=True)):
+        att = db.scalar(select(TruckstopPostingAttempt).where(TruckstopPostingAttempt.load_id == load.id)
+                        .order_by(TruckstopPostingAttempt.attempt_no.desc()).limit(1))
+        if att and att.status == "STARTED":
+            att.status, att.error_message = "UNCERTAIN", "worker interrupted during request"
+        transition(db, load, S.RETRY_PENDING, reason="recovered stuck posting")
+        enqueue(db, "post_load", {"load_id": str(load.id), "retry": True}, org_id=load.org_id, dedupe_key=f"post:{load.id}")
+        n += 1
+    return n
+
+
+def sweep_ready_loads(db: Session) -> int:
+    """Queue posting for READY_TO_POST loads (e.g. after Truckstop got configured or auto-posting re-enabled) and due retries."""
+    n = 0
+    for load in db.scalars(select(Load).where(Load.status == S.READY_TO_POST)):
+        if _posting_allowed(db, load)[0]:
+            if enqueue(db, "post_load", {"load_id": str(load.id)}, org_id=load.org_id, dedupe_key=f"post:{load.id}"):
+                n += 1
+    for load in db.scalars(select(Load).where(Load.status == S.RETRY_PENDING, Load.next_retry_at <= utcnow())):
+        if enqueue(db, "post_load", {"load_id": str(load.id), "retry": True}, org_id=load.org_id, dedupe_key=f"post:{load.id}"):
+            n += 1
+    return n
+
+
+# =============================================================== user corrections
+def apply_user_edits(db: Session, load: Load, fields: dict, actor: str) -> None:
+    """Persist reviewer corrections with provenance, then the caller revalidates (-> auto-post when valid)."""
+    from .normalization import normalize_value, raw_present
+    flat: dict = {}
+    for key, raw in fields.items():
+        if key not in FIELD_KEYS:
+            raise ValueError(f"unknown field {key}")
+        val = normalize_value(key, raw, date.today()) if raw_present(raw) else None
+        if raw_present(raw) and val is None:
+            raise ValueError(f"'{raw}' is not a valid value for {key}")
+        flat[key] = val
+        set_field_source(db, load, key, value=val, source=f"user_edit:{actor}", confidence=1.0 if val is not None else None,
+                         evidence=None, conflict=False, candidates=[])
+    apply_flat(db, load, flat)
+    load.fingerprint = compute_fingerprint(to_flat(load))
+    log_activity(db, load.org_id, "fields_edited", "load", str(load.id),
+                 f"{load.internal_load_id}: edited {', '.join(sorted(flat))}", actor=actor, meta={"fields": sorted(flat)})
+
+
+def revalidate_and_post(org_id, load_id, *, actor: str = "system") -> str:
+    """validate -> (valid) post immediately. Used by the API after corrections and by retry actions."""
+    with session_scope() as db:
+        load = validate_and_route_locked(db, org_id, load_id, actor)
+        status = load.status
+    if status == S.READY_TO_POST:
+        return post_load(org_id, load_id)
+    return status
+
+
+def validate_and_route_locked(db, org_id, load_id, actor):
+    if load_by_id(db, org_id, load_id) is None:
+        raise LookupError("load not found")
+    return validate_and_route(db, load_id, actor=actor)
+
+
+# =============================================================== Truckstop operations on posted loads
+def delete_posted(org_id, load_id, reason: str, comment: str, actor: str) -> None:
+    with session_scope() as db:
+        posted = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.org_id == org_id,
+                                                             TruckstopPostedLoad.load_id == load_id,
+                                                             TruckstopPostedLoad.deleted_at.is_(None)))
+        if posted is None:
+            raise LookupError("load is not posted on Truckstop")
+        client = ts_service.get_client(db, org_id)
+        guid = posted.truckstop_load_id
+    client.delete_load(guid, reason, comment)
+    with session_scope() as db:
+        posted = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == load_id))
+        posted.deleted_at = utcnow()
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        transition(db, load, S.IGNORED, actor=actor, reason="deleted from Truckstop")
+        log_activity(db, org_id, "truckstop_deleted", "load", str(load_id), f"{load.internal_load_id} deleted from Truckstop",
+                     actor=actor, meta={"reason": reason})
+
+
+def posted_guid(db, org_id, load_id) -> str:
+    p = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.org_id == org_id, TruckstopPostedLoad.load_id == load_id,
+                                                    TruckstopPostedLoad.deleted_at.is_(None)))
+    if p is None:
+        raise LookupError("load is not posted on Truckstop")
+    return p.truckstop_load_id

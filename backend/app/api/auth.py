@@ -1,0 +1,117 @@
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from ..config import get_settings
+from ..db import get_db
+from ..models import Organization, OrganizationMember, User, UserSession
+from ..security import create_token, hash_password, verify_password
+from ..services.activity import log_activity
+from .deps import Ctx, admin_ctx, auth_rate_limit, current_ctx
+
+router = APIRouter(tags=["auth"])
+
+
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=10, max_length=200)
+    full_name: str = ""
+    organization_name: str = Field(min_length=1, max_length=200)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+def _auth_response(db, user, org, role, request):
+    sess = UserSession(org_id=org.id, user_id=user.id, user_agent=(request.headers.get("user-agent") or "")[:300])
+    db.add(sess)
+    db.flush()
+    return {"access_token": create_token(user.id, org.id, sess.id), "token_type": "bearer",
+            "user": {"id": str(user.id), "email": user.email, "full_name": user.full_name, "role": role},
+            "organization": {"id": str(org.id), "name": org.name}}
+
+
+@router.post("/auth/register", dependencies=[Depends(auth_rate_limit)])
+def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
+    if not get_settings().allow_signup and db.scalar(select(User.id).limit(1)):
+        raise HTTPException(403, "Sign-up is disabled; ask an administrator for an account")
+    if db.scalar(select(User.id).where(User.email == body.email.lower())):
+        raise HTTPException(409, "An account with this email already exists")
+    org = Organization(name=body.organization_name)
+    user = User(email=body.email.lower(), full_name=body.full_name, password_hash=hash_password(body.password))
+    db.add_all([org, user])
+    db.flush()
+    db.add(OrganizationMember(org_id=org.id, user_id=user.id, role="owner"))
+    log_activity(db, org.id, "user_registered", "user", str(user.id), f"Organization created by {user.email}", actor=user.email)
+    return _auth_response(db, user, org, "owner", request)
+
+
+@router.post("/auth/login", dependencies=[Depends(auth_rate_limit)])
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == body.email.lower()))
+    if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "Invalid email or password")
+    m = db.scalar(select(OrganizationMember).where(OrganizationMember.user_id == user.id).order_by(OrganizationMember.created_at))
+    if m is None:
+        raise HTTPException(403, "Account has no organization")
+    return _auth_response(db, user, db.get(Organization, m.org_id), m.role, request)
+
+
+@router.post("/auth/logout")
+def logout(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+    from ..security import decode_token  # noqa
+    from datetime import datetime, timezone
+    # revoke every live session of this user in this org (simple, safe)
+    for s in db.scalars(select(UserSession).where(UserSession.user_id == ctx.user.id, UserSession.revoked_at.is_(None))):
+        s.revoked_at = datetime.now(timezone.utc)
+    return {"ok": True}
+
+
+@router.get("/auth/me")
+def me(ctx: Ctx = Depends(current_ctx)):
+    return {"user": {"id": str(ctx.user.id), "email": ctx.user.email, "full_name": ctx.user.full_name, "role": ctx.role},
+            "organization": {"id": str(ctx.org.id), "name": ctx.org.name}}
+
+
+class UserIn(BaseModel):
+    email: EmailStr
+    full_name: str = ""
+    password: str = Field(min_length=10, max_length=200)
+    role: str = "member"
+
+
+@router.get("/users")
+def list_users(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+    rows = db.execute(select(User, OrganizationMember).join(OrganizationMember, OrganizationMember.user_id == User.id)
+                      .where(OrganizationMember.org_id == ctx.org_id).order_by(User.created_at)).all()
+    return [{"id": str(u.id), "email": u.email, "full_name": u.full_name, "role": m.role, "created_at": u.created_at} for u, m in rows]
+
+
+@router.post("/users")
+def create_user(body: UserIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    if body.role not in ("admin", "member", "viewer"):
+        raise HTTPException(422, "role must be admin, member or viewer")
+    if db.scalar(select(User.id).where(User.email == body.email.lower())):
+        raise HTTPException(409, "A user with this email already exists")
+    u = User(email=body.email.lower(), full_name=body.full_name, password_hash=hash_password(body.password))
+    db.add(u)
+    db.flush()
+    db.add(OrganizationMember(org_id=ctx.org_id, user_id=u.id, role=body.role))
+    log_activity(db, ctx.org_id, "user_created", "user", str(u.id), f"User {u.email} added as {body.role}", actor=ctx.user.email)
+    return {"id": str(u.id), "email": u.email, "full_name": u.full_name, "role": body.role, "created_at": u.created_at}
+
+
+@router.delete("/users/{user_id}")
+def delete_user(user_id: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    m = db.scalar(select(OrganizationMember).where(OrganizationMember.org_id == ctx.org_id, OrganizationMember.user_id == user_id))
+    if m is None:
+        raise HTTPException(404, "User not found")
+    if str(m.user_id) == str(ctx.user.id):
+        raise HTTPException(400, "You cannot remove yourself")
+    if m.role == "owner":
+        raise HTTPException(400, "The owner cannot be removed")
+    db.delete(m)
+    log_activity(db, ctx.org_id, "user_removed", "user", user_id, "User removed", actor=ctx.user.email)
+    return {"ok": True}

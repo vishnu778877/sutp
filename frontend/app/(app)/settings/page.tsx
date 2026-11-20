@@ -1,0 +1,219 @@
+"use client";
+import React, { useState } from "react";
+import Link from "next/link";
+import { Plus, PlayCircle, Power, Trash2 } from "lucide-react";
+import { api } from "@/lib/api";
+import type { LlmConfig, LlmProviderInfo, Rules, UserRow, Role } from "@/lib/types";
+import { fmtDate } from "@/lib/format";
+import { useAuth } from "@/lib/auth";
+import {
+  Badge, Button, Card, Column, ConfirmDialog, DataTable, EmptyState, ErrorBanner, Field, Input, Modal, PageHeader, Select, Skeleton, Tabs, Toggle,
+  errMsg, useAsync, useToast,
+} from "@/components/ui";
+
+/* ---------------- AI providers ---------------- */
+function Providers() {
+  const { isAdmin } = useAuth();
+  const toast = useToast();
+  const providers = useAsync(() => api.get<LlmProviderInfo[]>("/llm/providers"), []);
+  const configs = useAsync(() => api.get<LlmConfig[]>("/llm/configs"), []);
+  const [open, setOpen] = useState(false);
+  const [edit, setEdit] = useState<LlmConfig | null>(null);
+  const [del, setDel] = useState<LlmConfig | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [results, setResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+
+  const list = configs.data ?? [];
+  const noneActive = !configs.loading && !list.some((c) => c.is_active);
+  const label = (k: string) => providers.data?.find((p) => p.key === k)?.label ?? k;
+
+  async function activate(c: LlmConfig) {
+    setBusy(`a${c.id}`);
+    try { await api.post(`/llm/configs/${c.id}/activate`); toast.push("success", `${c.label} is now active`); configs.reload(); }
+    catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(null); }
+  }
+  async function test(c: LlmConfig) {
+    setBusy(`t${c.id}`);
+    try { const r = await api.post<{ ok: boolean; message: string }>(`/llm/configs/${c.id}/test`); setResults((x) => ({ ...x, [c.id]: r })); }
+    catch (e) { setResults((x) => ({ ...x, [c.id]: { ok: false, message: errMsg(e) } })); } finally { setBusy(null); }
+  }
+  async function remove() {
+    if (!del) return;
+    setBusy(`d${del.id}`);
+    try { await api.del(`/llm/configs/${del.id}`); toast.push("success", "Provider deleted"); setDel(null); configs.reload(); }
+    catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(null); }
+  }
+
+  return (
+    <>
+      {noneActive && (
+        <ErrorBanner tone="warning">
+          <strong>No active AI provider.</strong> Automatic extraction is disabled until you add an API key and activate a provider. There is no default provider.
+        </ErrorBanner>
+      )}
+      {configs.error && <ErrorBanner message={configs.error} onRetry={configs.reload} />}
+      <Card title="AI providers" padded={false}
+        actions={<Button size="sm" disabled={!isAdmin} icon={<Plus className="h-4 w-4" />} onClick={() => { setEdit(null); setOpen(true); }}>Add provider</Button>}>
+        {configs.loading && !configs.data ? <Skeleton className="m-4 h-24" /> : list.length === 0 ? (
+          <EmptyState title="No AI providers configured" message="Add your own OpenAI, Anthropic, Gemini or OpenAI-compatible API key to enable extraction." />
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {list.map((c) => (
+              <li key={c.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0">
+                  <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-900">{c.label}{c.is_active ? <Badge tone="green">Active</Badge> : <Badge>Inactive</Badge>}</p>
+                  <p className="text-xs text-slate-600">{label(c.provider)} · {c.model} · key {c.api_key_masked}{c.base_url && ` · ${c.base_url}`}</p>
+                  {results[c.id] && <p className={`mt-1 text-xs ${results[c.id].ok ? "text-emerald-800" : "text-red-700"}`}>{results[c.id].ok ? "Test passed: " : "Test failed: "}{results[c.id].message}</p>}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="secondary" icon={<PlayCircle className="h-4 w-4" />} loading={busy === `t${c.id}`} onClick={() => test(c)}>Test</Button>
+                  {!c.is_active && <Button size="sm" disabled={!isAdmin} icon={<Power className="h-4 w-4" />} loading={busy === `a${c.id}`} onClick={() => activate(c)}>Activate</Button>}
+                  <Button size="sm" variant="secondary" disabled={!isAdmin} onClick={() => { setEdit(c); setOpen(true); }}>Edit</Button>
+                  <Button size="sm" variant="danger" disabled={!isAdmin} icon={<Trash2 className="h-4 w-4" />} onClick={() => setDel(c)}>Delete</Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+      {open && providers.data && <ProviderModal providers={providers.data} edit={edit} onClose={() => setOpen(false)} onSaved={() => { setOpen(false); configs.reload(); }} />}
+      <ConfirmDialog open={!!del} danger title="Delete AI provider?" confirmLabel="Delete" loading={!!del && busy === `d${del.id}`}
+        message={del?.is_active ? "This provider is currently active. Deleting it will disable automatic extraction until another provider is activated." : `Delete "${del?.label}" and its stored API key?`}
+        onCancel={() => setDel(null)} onConfirm={remove} />
+    </>
+  );
+}
+
+function ProviderModal({ providers, edit, onClose, onSaved }: { providers: LlmProviderInfo[]; edit: LlmConfig | null; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast();
+  const [provider, setProvider] = useState<string>(edit?.provider ?? providers[0]?.key ?? "openai");
+  const [labelV, setLabel] = useState(edit?.label ?? "");
+  const [model, setModel] = useState(edit?.model ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [baseUrl, setBaseUrl] = useState(edit?.base_url ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const needsBase = providers.find((p) => p.key === provider)?.needs_base_url ?? false;
+  const hints: Record<string, string> = { openai: "e.g. gpt-4o", anthropic: "e.g. claude-sonnet-4-5", gemini: "e.g. gemini-2.0-flash", openai_compatible: "Model name exposed by your endpoint" };
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault(); setBusy(true); setErr(null);
+    try {
+      const body: Record<string, unknown> = { label: labelV, provider, model, ...(needsBase ? { base_url: baseUrl } : {}) };
+      if (apiKey) body.api_key = apiKey;
+      if (edit) await api.put(`/llm/configs/${edit.id}`, body); else await api.post("/llm/configs", body);
+      toast.push("success", edit ? "Provider updated" : "Provider added");
+      onSaved();
+    } catch (e2) { setErr(errMsg(e2)); setBusy(false); }
+  }
+  return (
+    <Modal open onClose={onClose} title={edit ? "Edit AI provider" : "Add AI provider"}>
+      <form onSubmit={submit} className="space-y-4">
+        <ErrorBanner message={err} />
+        <Field label="Provider" htmlFor="pv"><Select id="pv" disabled={!!edit} value={provider} onChange={(e) => setProvider(e.target.value)}>{providers.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</Select></Field>
+        <Field label="Label" htmlFor="pl"><Input id="pl" required value={labelV} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Production OpenAI" /></Field>
+        <Field label="Model" htmlFor="pm" hint={hints[provider]}><Input id="pm" required value={model} onChange={(e) => setModel(e.target.value)} /></Field>
+        {needsBase && <Field label="Base URL" htmlFor="pb"><Input id="pb" type="url" required value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.example.com/v1" /></Field>}
+        <Field label="API key" htmlFor="pk" hint={edit ? `Leave blank to keep the current key (${edit.api_key_masked}).` : "Stored encrypted and never shown again."}>
+          <Input id="pk" type="password" required={!edit} autoComplete="new-password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+        </Field>
+        <div className="flex justify-end gap-2"><Button type="button" variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" loading={busy}>Save</Button></div>
+      </form>
+    </Modal>
+  );
+}
+
+/* ---------------- Users ---------------- */
+function Users() {
+  const { isAdmin, user: me } = useAuth();
+  const toast = useToast();
+  const { data, loading, error, reload } = useAsync(() => api.get<UserRow[]>("/users"), []);
+  const [open, setOpen] = useState(false);
+  const [del, setDel] = useState<UserRow | null>(null);
+  const [form, setForm] = useState({ email: "", full_name: "", password: "", role: "member" as Role });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function add(e: React.FormEvent) {
+    e.preventDefault(); setBusy(true); setErr(null);
+    try { await api.post("/users", form); toast.push("success", "User added"); setOpen(false); setForm({ email: "", full_name: "", password: "", role: "member" }); reload(); }
+    catch (e2) { setErr(errMsg(e2)); } finally { setBusy(false); }
+  }
+  async function remove() {
+    if (!del) return; setBusy(true);
+    try { await api.del(`/users/${del.id}`); toast.push("success", "User removed"); setDel(null); reload(); }
+    catch (e2) { toast.push("error", errMsg(e2)); } finally { setBusy(false); }
+  }
+  const cols: Column<UserRow>[] = [
+    { key: "n", header: "Name", render: (u) => u.full_name },
+    { key: "e", header: "Email", render: (u) => u.email },
+    { key: "r", header: "Role", render: (u) => <Badge tone={u.role === "owner" ? "purple" : u.role === "admin" ? "blue" : "gray"}>{u.role}</Badge> },
+    { key: "c", header: "Created", render: (u) => fmtDate(u.created_at) },
+    { key: "a", header: "", render: (u) => u.id === me?.id ? <span className="text-xs text-slate-500">You</span> :
+      <Button size="sm" variant="danger" disabled={!isAdmin} onClick={() => setDel(u)}>Remove</Button> },
+  ];
+  return (
+    <>
+      {!isAdmin && <ErrorBanner tone="info" message="Only admins and owners can manage users." />}
+      {error && <ErrorBanner message={error} onRetry={reload} />}
+      <Card title="Users" padded={false} actions={<Button size="sm" disabled={!isAdmin} icon={<Plus className="h-4 w-4" />} onClick={() => setOpen(true)}>Add user</Button>}>
+        <DataTable columns={cols} rows={data ?? []} rowKey={(u) => u.id} loading={loading && !data} empty={<EmptyState title="No users" />} />
+      </Card>
+      <Modal open={open} onClose={() => setOpen(false)} title="Add user">
+        <form onSubmit={add} className="space-y-4">
+          <ErrorBanner message={err} />
+          <Field label="Full name" htmlFor="uf"><Input id="uf" required value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} /></Field>
+          <Field label="Email" htmlFor="ue"><Input id="ue" type="email" required value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
+          <Field label="Temporary password" htmlFor="up"><Input id="up" type="password" required minLength={8} autoComplete="new-password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></Field>
+          <Field label="Role" htmlFor="ur"><Select id="ur" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as Role })}>
+            <option value="viewer">Viewer (read-only)</option><option value="member">Member</option><option value="admin">Admin</option>
+          </Select></Field>
+          <div className="flex justify-end gap-2"><Button type="button" variant="secondary" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit" loading={busy}>Add user</Button></div>
+        </form>
+      </Modal>
+      <ConfirmDialog open={!!del} danger title="Remove user?" confirmLabel="Remove" loading={busy} message={`${del?.full_name} (${del?.email}) will lose access immediately.`} onCancel={() => setDel(null)} onConfirm={remove} />
+    </>
+  );
+}
+
+/* ---------------- Notifications ---------------- */
+function Notifications() {
+  const { isAdmin } = useAuth();
+  const toast = useToast();
+  const { data, loading, error, reload, setData } = useAsync(() => api.get<Rules>("/rules"), []);
+  const [busy, setBusy] = useState(false);
+  async function save(next: Rules) {
+    const prev = data; setData(next); setBusy(true);
+    try { await api.put("/rules", next); toast.push("success", "Notification settings saved"); }
+    catch (e) { setData(prev); toast.push("error", errMsg(e)); } finally { setBusy(false); }
+  }
+  if (loading && !data) return <Skeleton className="h-48" />;
+  if (error || !data) return <ErrorBanner message={error ?? "Unavailable"} onRetry={reload} />;
+  const items = [["posted", "Load posted successfully"], ["review", "Load needs human review"], ["failed", "Posting failed"], ["integration", "Gmail / Truckstop integration problems"], ["duplicate", "Duplicate detected"]] as const;
+  return (
+    <Card title="In-app notifications">
+      <div className="space-y-4">
+        {!isAdmin && <p className="text-xs text-slate-500">Only admins and owners can change these settings.</p>}
+        {items.map(([k, l]) => <Toggle key={k} disabled={!isAdmin || busy} checked={data.notify_in_app[k]} label={l} onChange={(v) => save({ ...data, notify_in_app: { ...data.notify_in_app, [k]: v } })} />)}
+        <hr className="border-slate-100" />
+        <Toggle disabled={!isAdmin || busy} checked={data.notify_email.enabled} label="Email notifications for important exceptions"
+          description={data.notify_email.recipients.length ? `Recipients: ${data.notify_email.recipients.join(", ")}` : "No recipients configured."}
+          onChange={(v) => save({ ...data, notify_email: { ...data.notify_email, enabled: v } })} />
+        <p className="text-xs text-slate-500">Recipients and the full set of rules are managed in <Link className="text-brand-700 underline" href="/automation-rules">Automation Rules</Link>.</p>
+      </div>
+    </Card>
+  );
+}
+
+export default function SettingsPage() {
+  const [tab, setTab] = useState("providers");
+  return (
+    <>
+      <PageHeader title="Settings" />
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: "providers", label: "AI Providers" }, { key: "users", label: "Users" }, { key: "notifications", label: "Notifications" }]} />
+      {tab === "providers" && <Providers />}
+      {tab === "users" && <Users />}
+      {tab === "notifications" && <Notifications />}
+    </>
+  );
+}

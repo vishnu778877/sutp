@@ -1,0 +1,137 @@
+"""Background worker: python -m app.worker  (run any number of replicas)."""
+import logging
+import threading
+import time
+from sqlalchemy import select
+from .config import get_settings
+from .db import session_scope
+from .models import ConnectedEmailAccount, GmailMessage, utcnow
+from .services import jobs
+from .services import orchestrator as orch
+from .services.activity import notify, log_activity
+from .services.gmail import service as gmail
+from .services.gmail.client import GmailApiError, GmailAuthRevoked
+from .services.llm.providers import LLMError
+
+log = logging.getLogger("worker")
+
+
+def handle_job(db, job) -> None:
+    t, p = job.job_type, job.payload
+    if t == "sync_account":
+        acct = db.get(ConnectedEmailAccount, p["account_id"])
+        if acct is None or acct.status not in ("CONNECTED", "ERROR"):
+            return
+        try:
+            gmail.sync_account(db, acct)
+            gmail.ensure_watch(db, acct)
+        except GmailAuthRevoked:
+            return  # already marked REVOKED + notified
+        except GmailApiError as e:
+            acct.status, acct.last_error = "ERROR", str(e)[:500]
+            notify(db, acct.org_id, "integration", "Gmail sync problem", str(e)[:300], dedupe_key=f"gmail_sync:{acct.id}")
+            raise
+    elif t == "process_message":
+        orch.process_message(db, p["message_id"])
+    elif t == "validate_load":
+        orch.validate_and_route(db, p["load_id"])
+        db.commit()
+        from .models import Load
+        load = db.get(Load, p["load_id"])
+        if load and load.status == "READY_TO_POST":
+            jobs.enqueue(db, "post_load", {"load_id": p["load_id"]}, org_id=load.org_id, dedupe_key=f"post:{load.id}")
+    elif t == "post_load":
+        db.commit()
+        from .models import Load
+        load = db.get(Load, p["load_id"])
+        if load:
+            orch.post_load(load.org_id, load.id, retry_attempt=bool(p.get("retry")))
+    else:
+        raise ValueError(f"unknown job type {t}")
+
+
+def run_one(db_factory=None) -> bool:
+    """Claim and run a single job. Returns True if a job was processed."""
+    from .db import SessionLocal
+    db = SessionLocal()
+    try:
+        job = jobs.claim(db)
+        if job is None:
+            db.commit()
+            return False
+        job_id = job.id
+        db.commit()  # persist claim so other workers skip it
+    finally:
+        db.close()
+    db = SessionLocal()
+    try:
+        from .models import BackgroundJob
+        job = db.get(BackgroundJob, job_id)
+        try:
+            handle_job(db, job)
+            jobs.complete(db, job)
+            db.commit()
+        except orch.JobDeferred as d:
+            db.rollback()
+            job = db.get(BackgroundJob, job_id)
+            job.attempts = max(0, job.attempts - 1)
+            job.status, job.locked_at, job.last_error = "PENDING", None, str(d)[:500]
+            job.run_at = utcnow() + __import__("datetime").timedelta(seconds=d.delay)
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            log.exception("job %s failed", job_id)
+            job = db.get(BackgroundJob, job_id)
+            jobs.fail(db, job, f"{type(e).__name__}: {e}")
+            if job.status == "FAILED":
+                _dead_letter(db, job, e)
+            db.commit()
+    finally:
+        db.close()
+    return True
+
+
+def _dead_letter(db, job, err) -> None:
+    if job.job_type == "process_message":
+        msg = db.get(GmailMessage, job.payload["message_id"])
+        if msg:
+            msg.status, msg.error = "FAILED", str(err)[:500]
+            notify(db, msg.org_id, "failed", "Email processing failed", f"'{msg.subject[:80]}': {err}"[:500],
+                   dedupe_key=f"msgfail:{msg.id}")
+            log_activity(db, msg.org_id, "email_failed", "email", str(msg.id), f"processing failed: {err}"[:500])
+
+
+def scheduler_tick() -> None:
+    with session_scope() as db:
+        gmail.schedule_due_syncs(db)
+        orch.sweep_ready_loads(db)
+        orch.recover_stuck_posts(db)
+        jobs.recover_stale(db)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    s = get_settings()
+    stop = threading.Event()
+
+    def sched():
+        while not stop.is_set():
+            try:
+                scheduler_tick()
+            except Exception:
+                log.exception("scheduler tick failed")
+            stop.wait(15)
+
+    threading.Thread(target=sched, daemon=True).start()
+    log.info("worker started")
+    while True:
+        try:
+            if not run_one():
+                time.sleep(s.worker_poll_seconds)
+        except Exception:
+            log.exception("worker loop error")
+            time.sleep(s.worker_poll_seconds)
+
+
+if __name__ == "__main__":
+    main()

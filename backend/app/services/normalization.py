@@ -1,0 +1,297 @@
+"""Normalization: raw extracted strings -> canonical typed values, plus candidate resolution/conflict detection.
+Never invents values: unparseable input normalizes to None (and the validator reports it)."""
+import re
+from datetime import date, datetime
+from typing import Any
+from dateutil import parser as dparser
+
+US_STATES = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO",
+    "connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+    "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA", "maine": "ME",
+    "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS", "missouri": "MO",
+    "montana": "MT", "nebraska": "NE", "nevada": "NV", "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM",
+    "new york": "NY", "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR",
+    "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC", "south dakota": "SD", "tennessee": "TN",
+    "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA", "washington": "WA", "west virginia": "WV",
+    "wisconsin": "WI", "wyoming": "WY", "district of columbia": "DC",
+}
+CA_PROVINCES = {
+    "alberta": "AB", "british columbia": "BC", "manitoba": "MB", "new brunswick": "NB", "newfoundland and labrador": "NL",
+    "nova scotia": "NS", "ontario": "ON", "prince edward island": "PE", "quebec": "QC", "québec": "QC", "saskatchewan": "SK",
+    "northwest territories": "NT", "nunavut": "NU", "yukon": "YT",
+}
+MX_STATES = {"aguascalientes": "AGU", "baja california": "BCN", "chihuahua": "CHH", "coahuila": "COA", "jalisco": "JAL",
+             "nuevo leon": "NLE", "nuevo león": "NLE", "sonora": "SON", "tamaulipas": "TAM", "guanajuato": "GUA",
+             "queretaro": "QUE", "querétaro": "QUE", "puebla": "PUE", "veracruz": "VER", "yucatan": "YUC"}
+US_CODES = set(US_STATES.values())
+CA_CODES = set(CA_PROVINCES.values())
+MX_CODES = set(MX_STATES.values())
+COUNTRIES = {"us": "US", "usa": "US", "united states": "US", "united states of america": "US", "u.s.": "US", "u.s.a.": "US",
+             "ca": "CA", "can": "CA", "canada": "CA", "mx": "MX", "mex": "MX", "mexico": "MX", "méxico": "MX"}
+
+
+def _s(v: Any) -> str | None:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def norm_text(v):
+    s = _s(v)
+    return re.sub(r"\s+", " ", s) if s else None
+
+
+def norm_country(v):
+    s = _s(v)
+    if not s:
+        return None
+    return COUNTRIES.get(s.lower().rstrip("."), s.upper() if len(s) == 2 else None)
+
+
+def norm_state(v):
+    s = _s(v)
+    if not s:
+        return None
+    k = s.lower().rstrip(".")
+    for table in (US_STATES, CA_PROVINCES, MX_STATES):
+        if k in table:
+            return table[k]
+    up = s.upper().rstrip(".")
+    if up in US_CODES | CA_CODES | MX_CODES:
+        return up
+    return None  # unknown -> validator reports invalid
+
+
+def state_country(state: str | None) -> str | None:
+    if not state:
+        return None
+    if state in US_CODES:
+        return "US"
+    if state in CA_CODES:
+        return "CA"
+    if state in MX_CODES:
+        return "MX"
+    return None
+
+
+def norm_zip(v):
+    s = _s(v)
+    if not s:
+        return None
+    s = s.upper().replace(" ", "")
+    m = re.fullmatch(r"(\d{5})(?:-?(\d{4}))?", s)
+    if m:
+        return m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+    if re.fullmatch(r"[A-Z]\d[A-Z]\d[A-Z]\d", s):
+        return s[:3] + " " + s[3:]
+    return None
+
+
+def norm_phone(v):
+    s = _s(v)
+    if not s:
+        return None
+    digits = re.sub(r"\D", "", s)
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) == 10:
+        return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
+    return None
+
+
+def norm_number(v) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().lower()
+    if not s:
+        return None
+    mult = 1.0
+    if re.search(r"\d\s*k\b", s) and "lb" not in s.replace("k", "", 1)[:0]:
+        mult = 1000.0
+    m = re.search(r"-?\d[\d,]*\.?\d*", s)
+    if not m:
+        return None
+    try:
+        val = float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+    return val * mult
+
+
+def norm_weight(v) -> float | None:
+    """-> pounds. Handles '40,000 lbs', '40k', '18 tons', '18000 kg'."""
+    n = norm_number(v)
+    if n is None:
+        return None
+    s = str(v).lower() if not isinstance(v, (int, float)) else ""
+    if re.search(r"\b(kg|kgs|kilo)", s):
+        return round(n * 2.20462, 2)
+    if re.search(r"\bton", s) and not re.search(r"\blb", s):
+        return n * 2000.0
+    return n
+
+
+def norm_dimension(v) -> float | None:
+    """-> feet (the unit documented for load length; configurable in mapping config). Accepts inches/feet notation."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = _s(v)
+    if not s:
+        return None
+    s = s.lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:'|ft|feet|foot)\s*(?:(\d+(?:\.\d+)?)\s*(?:\"|in|inch|inches))?", s)
+    if m:
+        return round(float(m.group(1)) + (float(m.group(2)) / 12 if m.group(2) else 0), 2)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:\"|in|inch|inches)", s)
+    if m:
+        return round(float(m.group(1)) / 12, 2)
+    return norm_number(s)
+
+
+def norm_int(v):
+    n = norm_number(v)
+    if n is None:
+        return None
+    return int(round(n))
+
+
+def norm_date(v, ref: date | None = None) -> str | None:
+    """-> ISO date. Missing year -> next occurrence on/after the email's received date (`ref`)."""
+    s = _s(v)
+    if not s:
+        return None
+    ref = ref or date.today()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return date.fromisoformat(s).isoformat()
+        except ValueError:
+            return None
+    has_year = bool(re.search(r"\b(19|20)\d{2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2}\b", s))
+    try:
+        d = dparser.parse(s, default=datetime(ref.year, 1, 1), dayfirst=False, fuzzy=True).date()
+    except (ValueError, OverflowError, TypeError):
+        return None
+    if not has_year and d < ref:
+        try:
+            d = d.replace(year=d.year + 1)
+        except ValueError:
+            return None
+    return d.isoformat()
+
+
+def norm_time(v):
+    s = _s(v)
+    if not s:
+        return None
+    s = s.strip().lower()
+    if s in ("fcfs", "asap", "anytime", "any time"):
+        return None
+    m = re.fullmatch(r"(\d{1,2})(?::?(\d{2}))?\s*(am|pm|a|p)?(?:\s*[a-z]{2,4})?", s)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap:
+        if h > 12 or h == 0:
+            return None
+        if ap.startswith("p") and h != 12:
+            h += 12
+        if ap.startswith("a") and h == 12:
+            h = 0
+    if h > 23 or mi > 59:
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+
+def norm_currency(v):
+    s = _s(v)
+    if not s:
+        return None
+    s = s.upper()
+    if s in ("$", "USD", "US$", "US DOLLAR", "DOLLARS"):
+        return "USD"
+    if s in ("CAD", "C$", "CA$"):
+        return "CAD"
+    if s in ("MXN", "MX$"):
+        return "MXN"
+    return None
+
+
+def norm_rate_type(v):
+    s = _s(v)
+    if not s:
+        return None
+    s = s.lower()
+    if "flat" in s or "all" in s or "total" in s:
+        return "flat"
+    if "mile" in s or "/mi" in s or "per mile" in s:
+        return "per_mile"
+    return s[:40]
+
+
+def norm_equipment(v, synonyms: dict[str, int] | None = None) -> str | None:
+    """Keep the cleaned text; ID mapping is done in the Truckstop mapping layer (never a free string at the API)."""
+    return norm_text(v)
+
+
+NORMALIZERS = {
+    "weight": norm_weight, "length": norm_dimension, "width": norm_dimension, "height": norm_dimension,
+    "truck_quantity": norm_int, "pallet_count": norm_int, "piece_count": norm_int,
+    "rate": norm_number, "all_in_rate": norm_number, "currency": norm_currency, "rate_type": norm_rate_type,
+    "equipment_type": norm_equipment,
+}
+for _p in ("pickup", "delivery"):
+    NORMALIZERS.update({
+        f"{_p}_state": norm_state, f"{_p}_zip": norm_zip, f"{_p}_country": norm_country,
+        f"{_p}_early_time": norm_time, f"{_p}_late_time": norm_time, f"{_p}_contact_phone": norm_phone,
+    })
+
+
+def normalize_value(key: str, raw: Any, ref: date | None = None):
+    if key.endswith("_date"):
+        return norm_date(raw, ref)
+    fn = NORMALIZERS.get(key, norm_text)
+    return fn(raw)
+
+
+def raw_present(raw: Any) -> bool:
+    return raw is not None and str(raw).strip() != ""
+
+
+def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None) -> dict:
+    """candidates: [{value, source, confidence, evidence}] -> resolved field.
+    Conflict = two or more candidates whose *normalized* values differ. We never pick a winner on conflict."""
+    normed = []
+    for c in candidates:
+        if not raw_present(c.get("value")):
+            continue
+        nv = normalize_value(key, c["value"], ref)
+        normed.append({**c, "raw": c["value"], "value": nv})
+    usable = [c for c in normed if c["value"] is not None]
+    unparseable = [c for c in normed if c["value"] is None]
+    if not normed:
+        return {"value": None, "confidence": None, "source": None, "evidence": None, "conflict": False, "candidates": []}
+    distinct = {}
+    for c in usable:
+        distinct.setdefault(str(c["value"]).lower(), []).append(c)
+    if len(distinct) > 1:
+        return {"value": None, "confidence": min(c.get("confidence") or 0 for c in usable), "source": None, "evidence": None,
+                "conflict": True, "candidates": [{"value": c["value"], "source": c.get("source"),
+                                                  "confidence": c.get("confidence"), "evidence": c.get("evidence")} for c in usable]}
+    if usable:
+        best = max(usable, key=lambda c: c.get("confidence") or 0)
+        # agreement across independent sources slightly boosts confidence
+        conf = best.get("confidence") or 0
+        if len(usable) > 1:
+            conf = min(1.0, conf + 0.05)
+        return {"value": best["value"], "confidence": conf, "source": best.get("source"), "evidence": best.get("evidence"),
+                "conflict": False, "candidates": [{"value": c["value"], "source": c.get("source"),
+                                                   "confidence": c.get("confidence"), "evidence": c.get("evidence")} for c in usable]}
+    # only unparseable values: keep the raw text so the reviewer sees it, flagged invalid by the validator
+    c = unparseable[0]
+    return {"value": None, "confidence": c.get("confidence"), "source": c.get("source"), "evidence": c.get("evidence"),
+            "conflict": False, "invalid_raw": c["raw"], "candidates": [{"value": c["raw"], "source": c.get("source"),
+                                                                         "confidence": c.get("confidence"), "evidence": c.get("evidence")}]}

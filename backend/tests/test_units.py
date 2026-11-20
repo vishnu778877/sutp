@@ -1,0 +1,323 @@
+import base64
+import io
+import json
+from datetime import date, datetime, timedelta, timezone
+import httpx
+import pytest
+from app.services import normalization as n
+from app.services.documents import extract_text, html_to_text
+from app.services.llm.providers import LLMClient, LLMError, extract_json
+from app.services.truckstop.client import (TruckstopAuthError, TruckstopClient, TruckstopRejected, TruckstopRetryable,
+                                           TruckstopUncertain)
+from app.services.truckstop.mapping import build_payload, validate_payload
+from app.state_machine import InvalidTransition, can_transition
+
+
+# ---------- normalization ----------
+@pytest.mark.parametrize("raw,exp", [("40,000 lbs", 40000), ("40k", 40000), ("18 tons", 36000), (45000, 45000), ("TBD", None)])
+def test_weight(raw, exp):
+    assert n.norm_weight(raw) == exp
+
+
+def test_dates_and_times():
+    ref = date(2026, 11, 16)
+    assert n.norm_date("Nov 20", ref) == "2026-11-20"
+    assert n.norm_date("Jan 5", ref) == "2027-01-05"  # next occurrence, not the past
+    assert n.norm_date("11/21/2026", ref) == "2026-11-21"
+    assert n.norm_date("garbage", ref) is None
+    assert n.norm_time("8am") == "08:00" and n.norm_time("14:30") == "14:30" and n.norm_time("12pm") == "12:00"
+    assert n.norm_time("FCFS") is None and n.norm_time("25:00") is None
+
+
+def test_state_zip_phone_country():
+    assert n.norm_state("Texas") == "TX" and n.norm_state("tx") == "TX" and n.norm_state("Ontario") == "ON"
+    assert n.norm_state("Narnia") is None
+    assert n.norm_zip("75201") == "75201" and n.norm_zip("1234") is None and n.norm_zip("m5v 2t6") == "M5V 2T6"
+    assert n.norm_phone("(214) 555-0101") == "214-555-0101" and n.norm_phone("12") is None
+    assert n.norm_country("United States") == "US"
+
+
+def test_conflict_detection_never_picks_a_winner():
+    r = n.resolve_candidates("weight", [{"value": "40,000", "source": "email", "confidence": .9, "evidence": "a"},
+                                        {"value": "45000", "source": "pdf", "confidence": .9, "evidence": "b"}])
+    assert r["conflict"] and r["value"] is None and len(r["candidates"]) == 2
+    same = n.resolve_candidates("weight", [{"value": "40,000 lbs", "source": "e", "confidence": .9, "evidence": "a"},
+                                           {"value": "40000", "source": "p", "confidence": .8, "evidence": "b"}])
+    assert not same["conflict"] and same["value"] == 40000
+
+
+# ---------- state machine ----------
+def test_state_machine_rules():
+    assert can_transition("VALIDATION_IN_PROGRESS", "READY_TO_POST")
+    assert can_transition("POSTING_IN_PROGRESS", "RETRY_PENDING")
+    assert not can_transition("NEEDS_HUMAN_REVIEW", "POSTING_IN_PROGRESS")  # must revalidate first
+    assert not can_transition("EMAIL_RECEIVED", "POSTED_SUCCESSFULLY")
+    assert not can_transition("POSTED_SUCCESSFULLY", "READY_TO_POST")
+
+
+# ---------- mapping ----------
+FLAT = {"pickup_city": "Dallas", "pickup_state": "TX", "pickup_date": "2030-01-10", "delivery_city": "Atlanta",
+        "delivery_state": "GA", "equipment_type": "Reefer", "commodity": "frozen food", "weight": 30000.0,
+        "pickup_country": "US", "delivery_country": "US"}
+
+
+def test_payload_matches_documented_schema():
+    p, issues = build_payload(FLAT, internal_load_id="LD-1", mapping_cfg=None)
+    assert not issues and not validate_payload(p)
+    assert p["equipmentAttributes"]["equipmentTypeId"] == 31 and p["commodityId"] == 26
+    assert p["loadStops"][0]["earlyDateTime"] == "2030-01-10T00:00:00"
+    assert {"Dimensional", "LoadActionAttributes"} <= set(p)  # documented casing
+
+
+def test_unmapped_equipment_and_commodity_not_guessed():
+    _, issues = build_payload({**FLAT, "equipment_type": "Spaceship"}, internal_load_id="LD-1", mapping_cfg=None)
+    assert issues[0]["code"] == "equipment_unmapped"
+    _, issues = build_payload({**FLAT, "commodity": None}, internal_load_id="LD-1", mapping_cfg=None)
+    assert issues[0]["code"] == "commodity_missing"
+    p, issues = build_payload({**FLAT, "commodity": None}, internal_load_id="LD-1", mapping_cfg={"default_commodity_id": 75})
+    assert not issues and p["commodityId"] == 75
+
+
+def test_schema_rejects_bad_payload():
+    p, _ = build_payload(FLAT, internal_load_id="LD-1", mapping_cfg=None)
+    p["loadStops"] = p["loadStops"][:1]
+    p["bogus"] = 1
+    assert len(validate_payload(p)) >= 2
+
+
+# ---------- documents ----------
+def test_csv_xlsx_docx_html():
+    assert "Dallas" in extract_text("a.csv", b"Origin,Dest\nDallas,Atlanta\n")
+    from openpyxl import Workbook
+    wb = Workbook()
+    wb.active.append(["Origin", "Weight"])
+    wb.active.append(["Dallas", 45000])
+    buf = io.BytesIO()
+    wb.save(buf)
+    assert "45000" in extract_text("a.xlsx", buf.getvalue())
+    from docx import Document
+    d = Document()
+    d.add_paragraph("Pickup in Dallas")
+    buf = io.BytesIO()
+    d.save(buf)
+    assert "Dallas" in extract_text("a.docx", buf.getvalue())
+    assert "A | B" in html_to_text("<table><tr><td>A</td><td>B</td></tr></table><script>x()</script>")
+    with pytest.raises(Exception):
+        extract_text("a.exe", b"x")
+
+
+def test_pdf_text_extraction():
+    content = b"BT /F1 12 Tf 72 720 Td (Pickup Dallas TX to Atlanta GA 40000 lbs) Tj ET"
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offs = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    x = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offs)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (len(objs) + 1, x)
+    assert "Dallas" in extract_text("rc.pdf", out)
+
+
+# ---------- LLM providers (HTTP mocked) ----------
+def _llm(provider, handler, **kw):
+    return LLMClient(provider, "m", "key", http=httpx.Client(transport=httpx.MockTransport(handler)), **kw)
+
+
+def test_openai_anthropic_gemini_parsing():
+    def openai(req):
+        assert req.headers["authorization"] == "Bearer key"
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {"prompt_tokens": 1}})
+
+    def anth(req):
+        assert req.headers["x-api-key"] == "key" and "anthropic-version" in req.headers
+        return httpx.Response(200, json={"content": [{"type": "tool_use", "name": "emit_result", "input": {"ok": True}}]})
+
+    def gem(req):
+        assert req.headers["x-goog-api-key"] == "key" and "key=" not in str(req.url)  # key never in URL
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '```json\n{"ok": true}\n```'}]}}]})
+    assert _llm("openai", openai).test() == "ok"
+    assert _llm("anthropic", anth).generate_json("s", "u", {"type": "object"}).data == {"ok": True}
+    assert _llm("gemini", gem).test() == "ok"
+    assert _llm("openai_compatible", openai, base_url="https://x.test/v1").test() == "ok"
+    with pytest.raises(LLMError):
+        _llm("openai", lambda r: httpx.Response(401, text="bad key")).test()
+    with pytest.raises(LLMError):
+        extract_json("not json at all")
+
+
+# ---------- Truckstop client (HTTP mocked) ----------
+class Tok:
+    forced = 0
+
+    def get_access_token(self, *, force_refresh=False):
+        if force_refresh:
+            Tok.forced += 1
+        return "tok"
+
+
+def _ts(handler):
+    return TruckstopClient("https://api-int.truckstop.com", Tok(), http=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_ts_create_success_and_headers():
+    def h(req):
+        assert req.url.path == "/loadmanagement/v2/load" and req.method == "POST"
+        assert req.headers["authorization"] == "Bearer tok"
+        return httpx.Response(201, json={"loadId": "abc"}, headers={"CorrelationId": "c1"})
+    r = _ts(h).create_load({"x": 1})
+    assert r.status == 201 and r.body["loadId"] == "abc" and r.correlation_id == "c1"
+
+
+@pytest.mark.parametrize("status,exc", [(400, TruckstopRejected), (422, TruckstopRejected), (429, TruckstopRetryable),
+                                        (503, TruckstopRetryable), (500, TruckstopUncertain), (502, TruckstopUncertain),
+                                        (403, TruckstopAuthError)])
+def test_ts_error_classification(status, exc):
+    with pytest.raises(exc):
+        _ts(lambda r: httpx.Response(status, json={"e": 1})).create_load({})
+
+
+def test_ts_timeout_is_uncertain_connect_error_is_retryable():
+    def timeout(req):
+        raise httpx.ReadTimeout("t")
+
+    def refused(req):
+        raise httpx.ConnectError("c")
+    with pytest.raises(TruckstopUncertain):
+        _ts(timeout).create_load({})
+    with pytest.raises(TruckstopRetryable):
+        _ts(refused).create_load({})
+
+
+def test_ts_401_refreshes_token_once():
+    calls = []
+
+    def h(req):
+        calls.append(1)
+        return httpx.Response(401) if len(calls) == 1 else httpx.Response(201, json={"loadId": "z"})
+    Tok.forced = 0
+    assert _ts(h).create_load({}).status == 201 and Tok.forced == 1
+
+
+def test_ts_find_load_by_number_scans_search_results():
+    def h(req):
+        if req.url.path.endswith("searchfield"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"pagination": {"totalPages": 1}, "data": [{"loadId": "g1", "loadNumber": "LD-9"}]})
+    assert _ts(h).find_load_by_number("LD-9")["loadId"] == "g1"
+    assert _ts(h).find_load_by_number("LD-1") is None
+
+
+def test_ts_token_provider_uses_documented_flow():
+    from app.services.truckstop.client import PasswordTokenProvider
+    seen = {}
+
+    def h(req):
+        seen["url"], seen["auth"], seen["body"] = str(req.url), req.headers["authorization"], req.content.decode()
+        return httpx.Response(200, json={"access_token": "A", "refresh_token": "R", "expires_in": 1199})
+    p = PasswordTokenProvider("o", lambda: None, "https://api-int.truckstop.com", http=httpx.Client(transport=httpx.MockTransport(h)))
+    d = p._token_request({"client_id": "id", "client_secret": "sec"}, {"grant_Type": "password", "username": "u", "password": "p"})
+    assert d["access_token"] == "A"
+    assert seen["url"] == "https://api-int.truckstop.com/auth/token?scope=truckstop"
+    assert seen["auth"] == "Basic " + base64.b64encode(b"id:sec").decode()
+    assert "grant_Type=password" in seen["body"]
+
+
+# ---------- Gmail parsing / sync ----------
+def _b64(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+def gmail_msg(mid="g1", body="Dallas TX to Atlanta GA", att=None):
+    parts = [{"mimeType": "text/plain", "body": {"data": _b64(body)}}]
+    if att:
+        parts.append({"mimeType": "text/csv", "filename": att[0], "body": {"attachmentId": "a1", "size": len(att[1])}})
+    return {"id": mid, "threadId": "th1", "internalDate": str(int(datetime.now(timezone.utc).timestamp() * 1000)), "labelIds": ["INBOX"],
+            "payload": {"headers": [{"name": "From", "value": "s@c.test"}, {"name": "Subject", "value": "Load"}], "mimeType": "multipart/mixed",
+                        "parts": parts}}
+
+
+class FakeGmail:
+    def __init__(self, msgs):
+        self.msgs = {m["id"]: m for m in msgs}
+        self.att = b"Origin,Dest\nDallas,Atlanta\n"
+
+    def list_labels(self):
+        return [{"id": "INBOX", "name": "INBOX"}]
+
+    def list_messages(self, q="", label_ids=None, max_pages=5):
+        return [{"id": i} for i in self.msgs]
+
+    def get_message(self, mid):
+        return self.msgs[mid]
+
+    def get_attachment(self, mid, aid):
+        return self.att
+
+
+def test_gmail_sync_is_idempotent_and_stores_attachments(org):
+    from sqlalchemy import func, select
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount, GmailAttachment, GmailMessage, BackgroundJob
+    from app.services.gmail import service as g
+    from app.services.documents import get_storage
+    fake = FakeGmail([gmail_msg(att=("rc.csv", b"x" * 10))])
+    for _ in range(2):  # run twice: no duplicates
+        with session_scope() as db:
+            g.sync_account(db, db.get(ConnectedEmailAccount, org["account_id"]), fake)
+    with session_scope() as db:
+        assert db.scalar(select(func.count()).select_from(GmailMessage)) == 1
+        a = db.scalar(select(GmailAttachment))
+        assert a.extraction_status == "PENDING" and get_storage().get(a.storage_key) == fake.att
+        assert db.scalar(select(func.count()).select_from(BackgroundJob).where(BackgroundJob.job_type == "process_message")) == 1
+
+
+def test_gmail_filters_and_revoked_token(org):
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount, Notification
+    from app.services.gmail import service as g
+    from app.services.gmail.client import GmailAuthRevoked, GmailClient
+    from app.services.rules import save_rules
+    from sqlalchemy import select, func
+    with session_scope() as db:
+        save_rules(db, org["org_id"], {"sender_filters": ["nobody@x.test"]})
+        g.sync_account(db, db.get(ConnectedEmailAccount, org["account_id"]), FakeGmail([gmail_msg()]))
+    with session_scope() as db:
+        from app.models import GmailMessage
+        assert db.scalar(select(func.count()).select_from(GmailMessage)) == 0  # sender filter honoured
+
+    class Store:
+        refresh_token, access_token, expires_at = "r", None, None
+
+        def update(self, *a):
+            pass
+    revoked = GmailClient(Store(), http=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(400, json={"error": "invalid_grant"}))))
+    with session_scope() as db:
+        acct = db.get(ConnectedEmailAccount, org["account_id"])
+        with pytest.raises(GmailAuthRevoked):
+            g.sync_account(db, acct, revoked)
+        assert acct.status == "REVOKED"
+        db.flush()
+        assert db.scalar(select(func.count()).select_from(Notification).where(Notification.kind == "gmail_auth")) == 1
+
+
+def test_gmail_oauth_state_and_url():
+    from app.security import read_state, signed_state
+    from app.services.gmail.client import authorization_url
+    import jwt
+    s = signed_state({"org": "o"})
+    assert read_state(s)["org"] == "o"
+    with pytest.raises(jwt.PyJWTError):
+        read_state(s + "x")
+    url = authorization_url(s)
+    assert "gmail.readonly" in url and "access_type=offline" in url and "gmail.modify" not in url
+
+
+def test_secrets_encrypted_roundtrip():
+    from app.security import decrypt, encrypt
+    t = encrypt("super-secret")
+    assert "super-secret" not in t and decrypt(t) == "super-secret"

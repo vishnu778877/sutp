@@ -1,0 +1,116 @@
+"""Provider-agnostic LLM access. The org chooses provider/model/key in the UI; there is no default provider.
+
+Every provider returns parsed JSON. The model has no tools and no access to application actions: it only returns
+JSON that is then schema-validated, so document content cannot trigger application behaviour."""
+import json
+import re
+from dataclasses import dataclass
+import httpx
+
+
+class LLMError(Exception):
+    pass
+
+
+PROVIDERS = [
+    {"key": "openai", "label": "OpenAI", "needs_base_url": False},
+    {"key": "anthropic", "label": "Anthropic (Claude)", "needs_base_url": False},
+    {"key": "gemini", "label": "Google Gemini", "needs_base_url": False},
+    {"key": "openai_compatible", "label": "OpenAI-compatible endpoint", "needs_base_url": True},
+]
+
+
+@dataclass
+class LLMResult:
+    data: dict
+    usage: dict
+    raw_text: str
+
+
+def extract_json(text: str) -> dict:
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S)
+    try:
+        v = json.loads(text)
+    except json.JSONDecodeError:
+        i, j = text.find("{"), text.rfind("}")
+        if i == -1 or j <= i:
+            raise LLMError("model did not return JSON")
+        try:
+            v = json.loads(text[i:j + 1])
+        except json.JSONDecodeError as e:
+            raise LLMError(f"model returned malformed JSON: {e}") from e
+    if not isinstance(v, dict):
+        raise LLMError("model JSON is not an object")
+    return v
+
+
+class LLMClient:
+    def __init__(self, provider: str, model: str, api_key: str, base_url: str | None = None,
+                 http: httpx.Client | None = None, timeout: float = 120.0):
+        self.provider, self.model, self.api_key, self.base_url = provider, model, api_key, base_url
+        self.http = http or httpx.Client(timeout=timeout)
+
+    def generate_json(self, system: str, user: str, json_schema: dict | None = None, max_tokens: int = 8000) -> LLMResult:
+        fn = {"openai": self._openai, "openai_compatible": self._openai, "anthropic": self._anthropic,
+              "gemini": self._gemini}.get(self.provider)
+        if fn is None:
+            raise LLMError(f"unknown provider {self.provider}")
+        try:
+            return fn(system, user, json_schema, max_tokens)
+        except httpx.HTTPError as e:
+            raise LLMError(f"{self.provider} request failed: {e}") from e
+
+    def _post(self, url, headers, body):
+        r = self.http.post(url, headers=headers, json=body)
+        if r.status_code >= 400:
+            msg = r.text[:400]
+            raise LLMError(f"{self.provider} HTTP {r.status_code}: {msg}")
+        return r.json()
+
+    def _openai(self, system, user, schema, max_tokens):
+        base = (self.base_url or "https://api.openai.com/v1").rstrip("/")
+        body = {"model": self.model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "response_format": {"type": "json_object"}}
+        j = self._post(f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}, body)
+        try:
+            text = j["choices"][0]["message"]["content"]
+        except (KeyError, IndexError) as e:
+            raise LLMError("unexpected OpenAI response shape") from e
+        u = j.get("usage", {})
+        return LLMResult(extract_json(text), {"input": u.get("prompt_tokens"), "output": u.get("completion_tokens")}, text)
+
+    def _anthropic(self, system, user, schema, max_tokens):
+        base = (self.base_url or "https://api.anthropic.com").rstrip("/")
+        body = {"model": self.model, "max_tokens": max_tokens, "system": system,
+                "messages": [{"role": "user", "content": user}]}
+        if schema:  # forced tool call = reliable structured output
+            body["tools"] = [{"name": "emit_result", "description": "Return the structured result.", "input_schema": schema}]
+            body["tool_choice"] = {"type": "tool", "name": "emit_result"}
+        j = self._post(f"{base}/v1/messages", {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}, body)
+        u = j.get("usage", {})
+        usage = {"input": u.get("input_tokens"), "output": u.get("output_tokens")}
+        for block in j.get("content", []):
+            if block.get("type") == "tool_use":
+                return LLMResult(block["input"], usage, json.dumps(block["input"]))
+        text = "".join(b.get("text", "") for b in j.get("content", []) if b.get("type") == "text")
+        return LLMResult(extract_json(text), usage, text)
+
+    def _gemini(self, system, user, schema, max_tokens):
+        base = (self.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+        body = {"systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": max_tokens}}
+        j = self._post(f"{base}/v1beta/models/{self.model}:generateContent", {"x-goog-api-key": self.api_key}, body)
+        try:
+            text = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"])
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"Gemini returned no content: {str(j)[:300]}") from e
+        u = j.get("usageMetadata", {})
+        return LLMResult(extract_json(text), {"input": u.get("promptTokenCount"), "output": u.get("candidatesTokenCount")}, text)
+
+    def test(self) -> str:
+        r = self.generate_json("Reply with JSON only.", 'Return {"ok": true}.', None, max_tokens=50)
+        if r.data.get("ok") is not True:
+            raise LLMError(f"unexpected reply: {r.raw_text[:100]}")
+        return "ok"

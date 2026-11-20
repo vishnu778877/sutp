@@ -1,0 +1,91 @@
+"""HTTP API tests: auth, RBAC, tenant isolation, review->edit->auto-post via PATCH, secrets never leaked."""
+import pytest
+from fastapi.testclient import TestClient
+from app.main import app
+from app.fields import LoadStatus as S
+from app.api import deps
+from .helpers import *  # noqa
+
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _reset_limits():
+    deps._hits.clear()
+
+
+def register(email="a@acme.example.com", org="Acme"):
+    r = client.post("/api/auth/register", json={"email": email, "password": "correct-horse-battery", "full_name": "A", "organization_name": org})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    return {"Authorization": f"Bearer {d['access_token']}"}, d
+
+
+def test_auth_flow_and_rbac():
+    h, d = register()
+    assert client.get("/api/auth/me", headers=h).json()["user"]["role"] == "owner"
+    assert client.get("/api/loads").status_code == 401
+    assert client.post("/api/auth/login", json={"email": "a@acme.example.com", "password": "wrong-password!!"}).status_code == 401
+    r = client.post("/api/users", headers=h, json={"email": "v@acme.example.com", "password": "correct-horse-battery", "role": "viewer"})
+    assert r.status_code == 200
+    vh = {"Authorization": "Bearer " + client.post("/api/auth/login", json={"email": "v@acme.example.com", "password": "correct-horse-battery"}).json()["access_token"]}
+    assert client.put("/api/rules", headers=vh, json={"auto_posting_enabled": False}).status_code == 403
+    assert client.get("/api/rules", headers=vh).status_code == 200
+    assert client.post("/api/auth/logout", headers=vh).json() == {"ok": True}
+    assert client.get("/api/auth/me", headers=vh).status_code == 401  # session revoked
+
+
+def test_register_rejects_weak_password():
+    r = client.post("/api/auth/register", json={"email": "x@y.example.com", "password": "short", "organization_name": "X"})
+    assert r.status_code == 422
+
+
+def test_llm_keys_are_masked_and_no_default_provider():
+    h, _ = register()
+    assert client.get("/api/llm/configs", headers=h).json() == []  # nothing preselected
+    r = client.post("/api/llm/configs", headers=h, json={"label": "G", "provider": "gemini", "model": "gemini-x", "api_key": "AIzaSECRETKEY1234"})
+    assert r.status_code == 200 and "SECRET" not in r.text and r.json()["api_key_masked"].endswith("1234")
+    assert client.post("/api/llm/configs", headers=h, json={"label": "x", "provider": "bogus", "model": "m", "api_key": "k"}).status_code == 422
+    assert "SECRET" not in client.get("/api/llm/configs", headers=h).text
+
+
+def test_truckstop_secrets_write_only():
+    h, _ = register()
+    client.put("/api/truckstop/credentials", headers=h, json={"environment": "integration", "client_id": "CID12345", "client_secret": "CSECRET",
+                                                               "username": "u@x.example.com", "password": "PW-SECRET"})
+    body = client.get("/api/truckstop/status", headers=h).text
+    assert "CSECRET" not in body and "PW-SECRET" not in body and "CID12345" not in body
+    assert client.get("/api/truckstop/status", headers=h).json()["configured"] is True
+
+
+def test_review_edit_auto_post_via_api_and_tenant_isolation(mock_ts):
+    h, d = register()
+    import uuid
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount
+    org_id = uuid.UUID(d["organization"]["id"])
+    with session_scope() as db:
+        a = ConnectedEmailAccount(org_id=org_id, email="o@acme.example.com", refresh_token_enc="x")
+        db.add(a)
+        db.flush()
+        ids = {"org_id": org_id, "account_id": a.id}
+    body = body_for_complete()
+    f = complete_fields(body)
+    del f["weight"]
+    (lid,) = run_pipeline(ids, add_message(ids, body), FakeLLM(extraction={"loads": [{"fields": f}]}))
+    r = client.get(f"/api/loads?statuses={S.NEEDS_HUMAN_REVIEW}", headers=h).json()
+    assert r["total"] == 1 and r["items"][0]["origin"] == "Dallas, TX"
+    det = client.get(f"/api/loads/{lid}", headers=h).json()
+    assert any(i["field"] == "weight" for i in det["issues"]) and "edit" in det["allowed_actions"]
+    assert client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "lots"}}).status_code == 422
+    out = client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "40000"}}).json()
+    assert out["load"]["status"] == S.POSTED_SUCCESSFULLY and out["load"]["truckstop_load_id"]
+    assert out["field_meta"]["weight"]["source"].startswith("user_edit")
+    assert client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "1"}}).status_code == 409  # posted: locked
+    # another org can neither see nor touch it
+    h2, _ = register("b@other.example.com", "Other")
+    assert client.get(f"/api/loads/{lid}", headers=h2).status_code == 404
+    assert client.get("/api/loads", headers=h2).json()["total"] == 0
+    s = client.get("/api/dashboard/summary", headers=h).json()
+    assert s["kpis"]["successfully_posted"] == 1 and s["posting_success_rate"] == 1.0
+    assert client.get("/api/activity", headers=h).json()["total"] > 3
