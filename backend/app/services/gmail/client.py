@@ -34,10 +34,10 @@ def _creds(creds):
     return s.google_client_id, s.google_client_secret, s.google_redirect_uri
 
 
-def authorization_url(state: str, creds=None) -> str:
+def authorization_url(state: str, creds=None, scopes: list[str] | None = None) -> str:
     cid, _secret, redirect = _creds(creds)
     q = {"client_id": cid, "redirect_uri": redirect, "response_type": "code",
-         "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent", "include_granted_scopes": "true",
+         "scope": " ".join(scopes or SCOPES), "access_type": "offline", "prompt": "consent", "include_granted_scopes": "true",
          "state": state}
     return f"{AUTH_URL}?{urlencode(q)}"
 
@@ -59,15 +59,19 @@ def revoke(token: str, http: httpx.Client | None = None) -> None:
         log.warning("token revoke call failed")
 
 
-def email_from_id_token(id_token: str) -> str | None:
+def id_token_claims(id_token: str) -> dict:
     """The id_token comes straight from Google's token endpoint over TLS, so the payload can be read without re-verifying."""
     import json
     try:
         payload = id_token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload)).get("email")
+        return json.loads(base64.urlsafe_b64decode(payload))
     except Exception:
-        return None
+        return {}
+
+
+def email_from_id_token(id_token: str) -> str | None:
+    return id_token_claims(id_token).get("email")
 
 
 class GmailClient:
@@ -114,7 +118,9 @@ class GmailClient:
     def list_labels(self) -> list[dict]:
         return self._get("/labels").get("labels", [])
 
-    def list_messages(self, q: str = "", label_ids: list[str] | None = None, max_pages: int = 5) -> list[dict]:
+    def list_messages(self, q: str = "", label_ids: list[str] | None = None, max_pages: int = 50) -> list[dict]:
+        """Gmail returns newest first, so a cap on pages would silently drop the OLDEST new mail after downtime (the sync
+        cursor still moves to the newest message). 50 pages = 5,000 messages per poll; beyond that is logged loudly."""
         out, token = [], None
         for _ in range(max_pages):
             params = {"maxResults": 100}
@@ -129,6 +135,8 @@ class GmailClient:
             token = d.get("nextPageToken")
             if not token:
                 break
+        else:
+            log.error("Gmail listing hit the %d-page cap with more results available; older new mail may be skipped", max_pages)
         return out
 
     def get_message(self, mid: str) -> dict:

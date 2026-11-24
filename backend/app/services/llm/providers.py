@@ -12,6 +12,10 @@ class LLMError(Exception):
     pass
 
 
+class LLMTruncated(LLMError):
+    """The model hit its output limit, so its JSON is cut off. Retry with a larger limit, never parse the partial text."""
+
+
 PROVIDERS = [
     {"key": "openai", "label": "OpenAI", "needs_base_url": False},
     {"key": "anthropic", "label": "Anthropic (Claude)", "needs_base_url": False},
@@ -45,6 +49,9 @@ def extract_json(text: str) -> dict:
     return v
 
 
+GEMINI_THINKING_HEADROOM = 2048
+
+
 class LLMClient:
     def __init__(self, provider: str, model: str, api_key: str, base_url: str | None = None,
                  http: httpx.Client | None = None, timeout: float = 120.0):
@@ -74,9 +81,12 @@ class LLMClient:
                 "response_format": {"type": "json_object"}}
         j = self._post(f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}, body)
         try:
-            text = j["choices"][0]["message"]["content"]
+            choice = j["choices"][0]
+            text = choice["message"]["content"]
         except (KeyError, IndexError) as e:
             raise LLMError("unexpected OpenAI response shape") from e
+        if choice.get("finish_reason") == "length":
+            raise LLMTruncated("OpenAI stopped at its output limit")
         u = j.get("usage", {})
         return LLMResult(extract_json(text), {"input": u.get("prompt_tokens"), "output": u.get("completion_tokens")}, text)
 
@@ -90,6 +100,8 @@ class LLMClient:
         j = self._post(f"{base}/v1/messages", {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}, body)
         u = j.get("usage", {})
         usage = {"input": u.get("input_tokens"), "output": u.get("output_tokens")}
+        if j.get("stop_reason") == "max_tokens":  # a forced tool call cut short would otherwise validate with loads missing
+            raise LLMTruncated("Anthropic stopped at max_tokens")
         for block in j.get("content", []):
             if block.get("type") == "tool_use":
                 return LLMResult(block["input"], usage, json.dumps(block["input"]))
@@ -98,14 +110,24 @@ class LLMClient:
 
     def _gemini(self, system, user, schema, max_tokens):
         base = (self.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+        # Gemini 2.5 "thinking" tokens count against maxOutputTokens and can leave no room for the JSON answer.
+        # Extraction needs no deliberation: turn thinking off where allowed (Flash) or to the minimum (Pro), and add
+        # headroom so the answer always fits.
+        gen = {"responseMimeType": "application/json", "maxOutputTokens": max_tokens + GEMINI_THINKING_HEADROOM}
+        m = self.model.lower()
+        if m.startswith("gemini-2.5-"):
+            gen["thinkingConfig"] = {"thinkingBudget": 128 if "pro" in m else 0}
         body = {"systemInstruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": user}]}],
-                "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": max_tokens}}
+                "generationConfig": gen}
         j = self._post(f"{base}/v1beta/models/{self.model}:generateContent", {"x-goog-api-key": self.api_key}, body)
         try:
-            text = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"])
+            cand = j["candidates"][0]
+            text = "".join(p.get("text", "") for p in cand["content"]["parts"])
         except (KeyError, IndexError) as e:
             raise LLMError(f"Gemini returned no content: {str(j)[:300]}") from e
+        if cand.get("finishReason") == "MAX_TOKENS":
+            raise LLMTruncated("Gemini stopped at its output limit")
         u = j.get("usageMetadata", {})
         return LLMResult(extract_json(text), {"input": u.get("promptTokenCount"), "output": u.get("candidatesTokenCount")}, text)
 

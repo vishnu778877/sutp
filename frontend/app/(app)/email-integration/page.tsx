@@ -12,6 +12,7 @@ import {
 } from "@/components/ui";
 
 const FREQS = [
+  { v: 5, l: "Every 5 seconds (near real-time)" }, { v: 10, l: "Every 10 seconds" }, { v: 30, l: "Every 30 seconds" },
   { v: 60, l: "Every minute" }, { v: 120, l: "Every 2 minutes" }, { v: 300, l: "Every 5 minutes" },
   { v: 600, l: "Every 10 minutes" }, { v: 900, l: "Every 15 minutes" }, { v: 1800, l: "Every 30 minutes" }, { v: 3600, l: "Every hour" },
 ];

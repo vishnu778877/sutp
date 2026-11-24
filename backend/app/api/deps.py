@@ -62,9 +62,28 @@ admin_ctx = require_role("admin")
 _hits: dict[str, deque] = defaultdict(deque)
 
 
+def client_ip(request: Request) -> str:
+    """The real caller. Behind our own frontend/proxy every request arrives from a local address, which would put all users
+    in one rate-limit bucket, so X-Forwarded-For is honoured only when the direct peer is loopback/private (a trusted hop)."""
+    peer = request.client.host if request.client else "?"
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd and _is_local(peer):
+        return fwd.split(",")[0].strip() or peer
+    return peer
+
+
+def _is_local(host: str) -> bool:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
 def rate_limit(request: Request):
     limit = get_settings().rate_limit_per_minute
-    key = "api:" + (request.client.host if request.client else "?")
+    key = "api:" + client_ip(request)
     now = time.monotonic()
     q = _hits[key]
     while q and now - q[0] > 60:
@@ -77,7 +96,7 @@ def rate_limit(request: Request):
 def auth_rate_limit(request: Request):
     """Stricter limit for login/register (brute force)."""
     now = time.monotonic()
-    key = "auth:" + (request.client.host if request.client else "?")
+    key = "auth:" + client_ip(request)
     q = _hits[key]
     while q and now - q[0] > 60:
         q.popleft()

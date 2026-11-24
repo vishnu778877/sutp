@@ -15,7 +15,9 @@ from ..rules import get_rules
 from .client import GmailApiError, GmailAuthRevoked, GmailClient, parse_message, sha256
 
 log = logging.getLogger(__name__)
-DEFAULT_SYNC_SECONDS = 120
+MIN_SYNC_SECONDS = 5
+DEFAULT_SYNC_SECONDS = max(MIN_SYNC_SECONDS, get_settings().gmail_poll_seconds)
+RESCAN_OVERLAP = timedelta(hours=1)  # each poll re-lists this much history so late-indexed mail is never missed
 
 
 class DbTokenStore:
@@ -47,7 +49,7 @@ def client_for(db: Session, account, http=None) -> GmailClient:
 
 
 def sync_frequency(account) -> int:
-    return int((account.config or {}).get("sync_frequency_seconds") or DEFAULT_SYNC_SECONDS)
+    return max(MIN_SYNC_SECONDS, int((account.config or {}).get("sync_frequency_seconds") or DEFAULT_SYNC_SECONDS))
 
 
 def get_account(db: Session, org_id) -> ConnectedEmailAccount | None:
@@ -189,8 +191,8 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
             after = datetime.fromisoformat(rules["processing_start_date"]).replace(tzinfo=timezone.utc)
         except ValueError:
             pass
-    if state.last_internal_date_ms:  # 1 day overlap; duplicates are rejected by the unique constraint
-        resume = datetime.fromtimestamp(state.last_internal_date_ms / 1000, tz=timezone.utc) - timedelta(days=1)
+    if state.last_internal_date_ms:  # small overlap keeps frequent polls cheap; duplicates are rejected by the unique constraint
+        resume = datetime.fromtimestamp(state.last_internal_date_ms / 1000, tz=timezone.utc) - RESCAN_OVERLAP
         after = max(after, resume) if after else resume
     if after is None:
         after = utcnow() - timedelta(days=2)  # first run without a start date: don't ingest whole history

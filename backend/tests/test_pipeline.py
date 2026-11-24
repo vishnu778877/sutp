@@ -23,7 +23,7 @@ def test_scenario_a_complete_load_auto_posts(org, mock_ts):
     sent = next(iter(mock_ts.loads.values()))
     # official structure / documented names
     assert sent["equipmentAttributes"]["equipmentTypeId"] == 43  # Van, from the official table
-    assert sent["loadStops"][0]["location"] == {"city": "Dallas", "state": "TX", "countryCode": "US"}
+    assert sent["loadStops"][0]["location"] == {"city": "Dallas", "state": "TX", "countryCode": "USA"}
     assert sent["Dimensional"]["weight"] == 40000.0
     assert sent["rateAttributes"]["postedAllInRate"] == {"amount": 2500.0, "currencyCode": "USD"}
     with session_scope() as db:

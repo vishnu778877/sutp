@@ -120,17 +120,31 @@ def main() -> None:
                 scheduler_tick()
             except Exception:
                 log.exception("scheduler tick failed")
-            stop.wait(15)
+            stop.wait(s.scheduler_tick_seconds)
+
+    try:
+        from .db import session_scope
+        from .services.env_defaults import seed_all_orgs
+        with session_scope() as db:
+            seed_all_orgs(db)
+    except Exception:
+        log.exception("could not apply env defaults")
+    def loop():
+        while True:
+            try:
+                if not run_one():
+                    time.sleep(s.worker_poll_seconds)
+            except Exception:
+                log.exception("worker loop error")
+                time.sleep(s.worker_poll_seconds)
 
     threading.Thread(target=sched, daemon=True).start()
-    log.info("worker started")
-    while True:
-        try:
-            if not run_one():
-                time.sleep(s.worker_poll_seconds)
-        except Exception:
-            log.exception("worker loop error")
-            time.sleep(s.worker_poll_seconds)
+    # Several job threads so a slow LLM call (up to a couple of minutes) never blocks mailbox polling or Truckstop posting.
+    # Safe: jobs are claimed with FOR UPDATE SKIP LOCKED and the handlers lock the rows they change.
+    for _ in range(max(1, s.worker_threads) - 1):
+        threading.Thread(target=loop, daemon=True).start()
+    log.info("worker started (%d job threads)", max(1, s.worker_threads))
+    loop()
 
 
 if __name__ == "__main__":

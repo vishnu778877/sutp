@@ -1,12 +1,18 @@
+import secrets
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from ..config import get_settings
+from ..config import email_domain_allowed, get_settings
 from ..db import get_db
 from ..models import Organization, OrganizationMember, User, UserSession
-from ..security import create_token, hash_password, verify_password
+from ..security import create_token, hash_password, signed_state, verify_password
 from ..services.activity import log_activity
+from ..services.gmail import client as gclient
+from ..services.gmail.oauth_config import env_creds
+from ..services.env_defaults import seed_org_from_env
+from ..services.google_login import BIND_COOKIE, LOGIN_SCOPES
 from .deps import Ctx, admin_ctx, auth_rate_limit, current_ctx
 
 router = APIRouter(tags=["auth"])
@@ -35,8 +41,13 @@ def _auth_response(db, user, org, role, request):
 
 @router.post("/auth/register", dependencies=[Depends(auth_rate_limit)])
 def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
-    if not get_settings().allow_signup and db.scalar(select(User.id).limit(1)):
+    s, has_users = get_settings(), db.scalar(select(User.id).limit(1)) is not None
+    if not s.allow_signup and has_users:
         raise HTTPException(403, "Sign-up is disabled; ask an administrator for an account")
+    if not s.allow_password_signup and has_users:
+        raise HTTPException(403, "Sign up with a password is turned off. Use Continue with Google, or ask an administrator for an account.")
+    if has_users and not email_domain_allowed(body.email):
+        raise HTTPException(403, "Sign-up is limited to approved email domains; ask an administrator for an account")
     if db.scalar(select(User.id).where(User.email == body.email.lower())):
         raise HTTPException(409, "An account with this email already exists")
     org = Organization(name=body.organization_name)
@@ -45,6 +56,7 @@ def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
     db.flush()
     db.add(OrganizationMember(org_id=org.id, user_id=user.id, role="owner"))
     log_activity(db, org.id, "user_registered", "user", str(user.id), f"Organization created by {user.email}", actor=user.email)
+    seed_org_from_env(db, org.id)
     return _auth_response(db, user, org, "owner", request)
 
 
@@ -57,6 +69,25 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     if m is None:
         raise HTTPException(403, "Account has no organization")
     return _auth_response(db, user, db.get(Organization, m.org_id), m.role, request)
+
+
+@router.get("/auth/providers")
+def providers():
+    """Which sign-in methods the login page should offer."""
+    return {"password": True, "google": env_creds() is not None, "password_signup": get_settings().allow_password_signup}
+
+
+@router.get("/auth/google/start", dependencies=[Depends(auth_rate_limit)])
+def google_start():
+    """Browser navigation target for 'Continue with Google'. A cookie binds the flow to this browser (login-CSRF protection)."""
+    creds = env_creds()
+    if creds is None:
+        raise HTTPException(503, "Google sign-in is not set up on this server.")
+    bind = secrets.token_urlsafe(24)
+    resp = RedirectResponse(gclient.authorization_url(signed_state({"kind": "login", "bind": bind}), creds, LOGIN_SCOPES))
+    resp.set_cookie(BIND_COOKIE, bind, max_age=600, path="/api", httponly=True, samesite="lax",
+                    secure=get_settings().frontend_url.startswith("https://"))
+    return resp
 
 
 @router.post("/auth/logout")

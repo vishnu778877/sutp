@@ -164,7 +164,8 @@ def norm_date(v, ref: date | None = None) -> str | None:
     s = _s(v)
     if not s:
         return None
-    ref = ref or date.today()
+    from ..timeutil import business_today
+    ref = ref or business_today()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         try:
             return date.fromisoformat(s).isoformat()

@@ -69,6 +69,36 @@ def test_payload_matches_documented_schema():
     assert {"Dimensional", "LoadActionAttributes"} <= set(p)  # documented casing
 
 
+def test_counts_are_sent_as_integers():
+    # Truckstop (staging) rejected palletCount 22.0: "Input string '22.0' is not a valid integer"
+    p, issues = build_payload({**FLAT, "pallet_count": 22.0, "piece_count": 5.0, "length": 53.0}, internal_load_id="LD-1", mapping_cfg=None)
+    assert not issues and not validate_payload(p)
+    dim = p["Dimensional"]
+    assert dim["palletCount"] == 22 and isinstance(dim["palletCount"], int)
+    assert dim["pieceCount"] == 5 and isinstance(dim["pieceCount"], int)
+    assert isinstance(dim["length"], float) and isinstance(dim["weight"], float)
+    p["Dimensional"]["palletCount"] = 22.5
+    assert validate_payload(p)  # fractional count is caught before we call Truckstop
+
+
+def test_negated_option_keywords_are_ignored():
+    from app.services.truckstop.mapping import map_options, merged_mapping
+    m = merged_mapping(None)
+    assert map_options("No tarp needed", mapping=m) == []
+    assert map_options("hazmat, not tarped; without team", mapping=m) == [2]
+    assert map_options("Tarp required", "driver must be team", mapping=m) == [1, 5]
+
+
+def test_country_codes_are_three_letter():
+    # Truckstop (staging): "Valid values for LoadStops[0].Location.CountryCode are ('USA','MEX','CAN')"
+    p, _ = build_payload({**FLAT, "pickup_country": "US", "delivery_country": "CA"}, internal_load_id="LD-1", mapping_cfg=None)
+    assert [s["location"]["countryCode"] for s in p["loadStops"]] == ["USA", "CAN"]
+    p, _ = build_payload({k: v for k, v in FLAT.items() if not k.endswith("_country")}, internal_load_id="LD-1", mapping_cfg=None)
+    assert [s["location"]["countryCode"] for s in p["loadStops"]] == ["USA", "USA"]
+    p["loadStops"][0]["location"]["countryCode"] = "US"
+    assert validate_payload(p)  # the old 2-letter value is caught locally now
+
+
 def test_unmapped_equipment_and_commodity_not_guessed():
     _, issues = build_payload({**FLAT, "equipment_type": "Spaceship"}, internal_load_id="LD-1", mapping_cfg=None)
     assert issues[0]["code"] == "equipment_unmapped"
@@ -147,6 +177,65 @@ def test_openai_anthropic_gemini_parsing():
         _llm("openai", lambda r: httpx.Response(401, text="bad key")).test()
     with pytest.raises(LLMError):
         extract_json("not json at all")
+
+
+def _gem_client(handler, model="gemini-2.5-flash"):
+    return LLMClient("gemini", model, "key", http=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_truncated_reply_is_detected_not_parsed():
+    from app.services.llm.providers import LLMTruncated
+    cut = lambda req: httpx.Response(200, json={"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"loads": [{"a": 1'}]}}]})
+    with pytest.raises(LLMTruncated):
+        _gem_client(cut).generate_json("s", "u")
+    with pytest.raises(LLMTruncated):
+        _llm("openai", lambda r: httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": '{"a":'}}]})).generate_json("s", "u")
+    with pytest.raises(LLMTruncated):
+        _llm("anthropic", lambda r: httpx.Response(200, json={"stop_reason": "max_tokens", "content": [{"type": "tool_use", "name": "emit_result", "input": {"loads": []}}]})).generate_json("s", "u", {"type": "object"})
+
+
+def test_extraction_retries_truncation_with_bigger_limit_and_repairs_bad_json():
+    from app.services import ai
+    seen = []
+
+    def handler(req):
+        cfg = json.loads(req.content)["generationConfig"]
+        seen.append(cfg["maxOutputTokens"])
+        n = len(seen)
+        if n == 1:   # first reply cut off
+            return httpx.Response(200, json={"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"loads": [{"fields": {'}]}}]})
+        if n == 2:   # second reply is broken JSON
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"loads": [ {"fields": {} } '}]}}]})
+        return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"loads": []}'}]}}]})
+    ext, _res, _dropped = ai.extract_loads(_gem_client(handler), subject="s", sender="a@b.c", received="2026-11-24T00:00:00",
+                                           docs=[{"id": "email_body", "text": "hello"}])
+    assert ext.loads == [] and len(seen) == 3
+    assert seen[1] > seen[0]  # retried with a larger output limit
+
+
+def test_extraction_gives_up_cleanly_when_still_too_long():
+    from app.services import ai
+    cut = lambda req: httpx.Response(200, json={"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "{"}]}}]})
+    with pytest.raises(LLMError, match="more extracted data"):
+        ai.extract_loads(_gem_client(cut), subject="s", sender="a@b.c", received="2026-11-24T00:00:00", docs=[{"id": "email_body", "text": "x"}])
+
+
+def test_gemini_thinking_cannot_starve_the_answer():
+    seen = {}
+
+    def gem(req):
+        seen[req.url.path] = json.loads(req.content)["generationConfig"]
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]})
+    for model, budget in (("gemini-2.5-flash", 0), ("gemini-2.5-pro", 128)):
+        client = LLMClient("gemini", model, "key", http=httpx.Client(transport=httpx.MockTransport(gem)))
+        assert client.test() == "ok"
+        cfg = seen[f"/v1beta/models/{model}:generateContent"]
+        assert cfg["thinkingConfig"] == {"thinkingBudget": budget}
+        assert cfg["maxOutputTokens"] > 50 + 1000  # headroom beyond the requested cap
+    # models without that knob get headroom only (no unknown fields sent)
+    client = LLMClient("gemini", "gemini-future", "key", http=httpx.Client(transport=httpx.MockTransport(gem)))
+    client.test()
+    assert "thinkingConfig" not in seen["/v1beta/models/gemini-future:generateContent"]
 
 
 # ---------- Truckstop client (HTTP mocked) ----------

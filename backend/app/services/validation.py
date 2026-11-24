@@ -4,8 +4,9 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from ..fields import FIELD_BY_KEY, HARD_REQUIRED
+from ..timeutil import business_today
 from .load_repo import to_flat, field_meta
-from .truckstop.mapping import build_payload, validate_payload
+from .truckstop.mapping import build_payload, truckstop_load_number, validate_payload
 
 MAX_WEIGHT_LBS = 200_000
 MAX_DIM_FT = 200
@@ -38,7 +39,7 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
     out = ValidationOutcome()
     flat = to_flat(load)
     meta = field_meta(db, load)
-    today = today or datetime.now(timezone.utc).date()
+    today = today or business_today()  # pickup-in-the-past is judged by the business-local date, not UTC
     required = sorted(set(rules.get("required_fields", [])) | set(HARD_REQUIRED))
     min_conf = float(rules.get("min_confidence", 0.7))
     iss = out.issues
@@ -128,7 +129,8 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
 
     # F. Truckstop mapping (only when basics are present, otherwise it just repeats 'missing')
     # Equipment/commodity mapping problems are always reported; schema validation only once basics are present.
-    payload, map_issues = build_payload(flat, internal_load_id=load.internal_load_id, mapping_cfg=mapping_cfg,
+    payload, map_issues = build_payload(flat, internal_load_id=truckstop_load_number(load.org_id, load.internal_load_id),
+                                        mapping_cfg=mapping_cfg,
                                         post_as_user_id=post_as_user_id)
     iss.extend(map_issues)
     if payload is not None and not out.errors:

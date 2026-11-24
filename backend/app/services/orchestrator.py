@@ -17,6 +17,7 @@ from ..fields import FIELD_KEYS, LoadStatus as S
 from ..models import (GmailAttachment, GmailMessage, Load, LoadExtractionResult, LoadValidationResult,
                       TruckstopIntegration, TruckstopPostedLoad, TruckstopPostingAttempt, utcnow)
 from ..state_machine import transition
+from ..timeutil import business_date, business_today
 from . import ai, documents
 from .activity import log_activity, notify
 from .duplicates import check_duplicate
@@ -27,11 +28,13 @@ from .load_repo import (apply_flat, compute_fingerprint, field_meta, load_by_id,
 from .normalization import resolve_candidates
 from .rules import get_rules
 from .truckstop import service as ts_service
+from .truckstop.mapping import truckstop_load_number
 from .truckstop.client import (TruckstopAuthError, TruckstopRejected, TruckstopRetryable, TruckstopUncertain, TruckstopError)
 from .validation import validate_load
 
 log = logging.getLogger(__name__)
 RETRY_DELAYS = [60, 300, 900, 1800, 3600]
+RECONCILE_RETRY_SECONDS = 300
 
 
 class JobDeferred(Exception):
@@ -139,7 +142,7 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
         return existing
     load = new_load(db, msg.org_id, msg.id, idx)
     transition(db, load, S.PROCESSING)
-    ref = msg.received_at.date()
+    ref = business_date(msg.received_at)  # "pickup 3/5" is read relative to the business-local date the email arrived
     flat, notes = {}, []
     for key in FIELD_KEYS:
         cands = [c.model_dump() for c in ld.fields.get(key, [])]
@@ -362,15 +365,21 @@ def _schedule_retry(db, load, rules, att, reason: str) -> None:
 
 
 def _record_posted(db, load, ts_id: str, payload: dict, response: dict, *, reconciled: bool) -> None:
-    try:
-        with db.begin_nested():
-            db.add(TruckstopPostedLoad(org_id=load.org_id, load_id=load.id, truckstop_load_id=str(ts_id),
-                                       state=((response.get("loadState") or {}).get("loadStateDescription")
-                                              if isinstance(response, dict) else None),
-                                       payload=payload, response=response, reconciled=reconciled))
-            db.flush()
-    except IntegrityError:
-        pass  # already recorded (unique load_id) - never double count
+    state = (response.get("loadState") or {}).get("loadStateDescription") if isinstance(response, dict) else None
+    existing = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == load.id))
+    if existing is not None and existing.deleted_at is not None:
+        # re-posted after "delete from Truckstop": point the record at the new posting (load_id is unique per load)
+        existing.truckstop_load_id, existing.state, existing.payload, existing.response = str(ts_id), state, payload, response
+        existing.reconciled, existing.deleted_at = reconciled, None
+        db.flush()
+    elif existing is None:
+        try:
+            with db.begin_nested():
+                db.add(TruckstopPostedLoad(org_id=load.org_id, load_id=load.id, truckstop_load_id=str(ts_id), state=state,
+                                           payload=payload, response=response, reconciled=reconciled))
+                db.flush()
+        except IntegrityError:
+            pass  # recorded concurrently (unique load_id) - never double count
     load.posted_at = utcnow()
     load.next_retry_at = None
     transition(db, load, S.POSTED_SUCCESSFULLY, reason="reconciled with Truckstop" if reconciled else "")
@@ -385,15 +394,16 @@ def reconcile_load(org_id, load_id) -> str:
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id)
         client = ts_service.get_client(db, org_id)
-        number = load.internal_load_id
+        number = truckstop_load_number(org_id, load.internal_load_id)
     try:
         found = client.find_load_by_number(number)
     except TruckstopError as e:
         with session_scope() as db:
             load = load_by_id(db, org_id, load_id, for_update=True)
             log_activity(db, org_id, "reconcile_failed", "load", str(load_id), f"{number}: could not reconcile ({e}); will retry later")
-            enqueue(db, "post_load", {"load_id": str(load_id), "retry": True}, org_id=org_id, delay_seconds=300,
-                    dedupe_key=f"post:{load_id}")
+            # The running post_load job holds the dedupe key, so a delayed job cannot be queued from here. Park the load until
+            # next_retry_at instead; sweep_ready_loads only re-queues it once that time has passed (no tight retry loop).
+            load.next_retry_at = utcnow() + timedelta(seconds=RECONCILE_RETRY_SECONDS)
         return "UNKNOWN"
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id, for_update=True)
@@ -435,7 +445,8 @@ def recover_stuck_posts(db: Session) -> int:
 def sweep_ready_loads(db: Session) -> int:
     """Queue posting for READY_TO_POST loads (e.g. after Truckstop got configured or auto-posting re-enabled) and due retries."""
     n = 0
-    for load in db.scalars(select(Load).where(Load.status == S.READY_TO_POST)):
+    for load in db.scalars(select(Load).where(Load.status == S.READY_TO_POST,
+                                              (Load.next_retry_at.is_(None)) | (Load.next_retry_at <= utcnow()))):
         if _posting_allowed(db, load)[0]:
             if enqueue(db, "post_load", {"load_id": str(load.id)}, org_id=load.org_id, dedupe_key=f"post:{load.id}"):
                 n += 1
@@ -453,7 +464,7 @@ def apply_user_edits(db: Session, load: Load, fields: dict, actor: str) -> None:
     for key, raw in fields.items():
         if key not in FIELD_KEYS:
             raise ValueError(f"unknown field {key}")
-        val = normalize_value(key, raw, date.today()) if raw_present(raw) else None
+        val = normalize_value(key, raw, business_today()) if raw_present(raw) else None
         if raw_present(raw) and val is None:
             raise ValueError(f"'{raw}' is not a valid value for {key}")
         flat[key] = val

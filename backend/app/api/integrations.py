@@ -1,6 +1,8 @@
 """Gmail, Truckstop, LLM-provider and rules endpoints."""
+import secrets
+from urllib.parse import quote
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
@@ -15,7 +17,8 @@ from ..services.gmail import client as gclient
 from ..services.gmail import service as gmail
 from ..services.gmail.imap_client import ImapAuthError, ImapError, ImapMailbox, normalize_app_password
 from ..services.gmail.imap_sync import open_mailbox
-from ..services.gmail.oauth_config import get_creds, suggested_redirect_uri
+from ..services.gmail.oauth_config import env_creds, get_creds, suggested_redirect_uri
+from ..services.google_login import BIND_COOKIE, LoginError, complete_login
 from ..services.llm.providers import LLMClient, LLMError, PROVIDERS
 from ..services.rules import get_rules, save_rules
 from ..services.truckstop import service as ts
@@ -46,12 +49,20 @@ def gmail_status(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db))
             "last_error": acct.last_error if acct else None, "config": _gmail_config(db, ctx.org_id, acct)}
 
 
+CONNECT_BIND_COOKIE = "g_connect_bind"
+
+
 @router.post("/gmail/connect", tags=["gmail"])
-def gmail_connect(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_connect(response: Response, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     creds = get_creds(db, ctx.org_id)
     if creds is None:
         raise HTTPException(503, "Google sign-in is not set up yet. Add the Google OAuth client ID and secret in Email Integration, or connect with an IMAP app password instead.")
-    state = signed_state({"org": str(ctx.org_id), "user": str(ctx.user.id)})
+    # The state is also bound to this browser by a cookie, so a link crafted by someone else cannot attach a victim's mailbox to
+    # another organization (the callback only accepts a state whose bind value matches the cookie).
+    bind = secrets.token_urlsafe(24)
+    state = signed_state({"org": str(ctx.org_id), "user": str(ctx.user.id), "bind": bind})
+    response.set_cookie(CONNECT_BIND_COOKIE, bind, max_age=600, path="/api", httponly=True, samesite="lax",
+                        secure=get_settings().frontend_url.startswith("https://"))
     return {"authorization_url": gclient.authorization_url(state, creds)}
 
 
@@ -142,25 +153,62 @@ def gmail_connect_imap(body: ImapConnectIn, ctx: Ctx = Depends(admin_ctx), db: S
     return {"ok": True, "account_email": acct.email, "auth_type": "imap"}
 
 
+def _same_secret(a, b) -> bool:
+    """Constant-time compare that cannot raise on non-ASCII cookie/state text."""
+    return bool(a) and secrets.compare_digest(str(a).encode(), str(b).encode())
+
+
+def _login_callback(request: Request, db: Session, code: str | None, state: dict | None, error: str | None):
+    """'Continue with Google' lands here too (same registered redirect URI). Success hands the session token to the
+    frontend in the URL fragment, which browsers never send to servers or put in logs."""
+    login = get_settings().frontend_url.rstrip("/") + "/login"
+    bind = request.cookies.get(BIND_COOKIE) or ""
+    if error or not code or state is None or not _same_secret(bind, state.get("bind", "")):
+        resp = RedirectResponse(f"{login}?error={quote(error or 'Google sign-in was cancelled or expired. Please try again.')}")
+    else:
+        try:
+            tok = gclient.exchange_code(code, creds=env_creds())
+            jwt_token = complete_login(db, tok, request.headers.get("user-agent") or "")
+            resp = RedirectResponse(f"{get_settings().frontend_url.rstrip('/')}/auth/callback#token={jwt_token}")
+        except Exception as e:
+            db.rollback()
+            msg = str(e) if isinstance(e, LoginError) else "Google sign-in failed. Please try again."
+            resp = RedirectResponse(f"{login}?error={quote(msg[:200])}")
+    resp.delete_cookie(BIND_COOKIE, path="/api")
+    return resp
+
+
 @router.get("/gmail/oauth/callback", tags=["gmail"])
-def gmail_callback(code: str | None = None, state: str | None = None, error: str | None = None, db: Session = Depends(get_db)):
+def gmail_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None,
+                   db: Session = Depends(get_db)):
     base = get_settings().frontend_url.rstrip("/") + "/email-integration"
-    if error or not code or not state:
-        return RedirectResponse(f"{base}?error={error or 'authorization_cancelled'}")
     try:
-        st = read_state(state)
+        st = read_state(state) if state else None
     except jwt.PyJWTError:
+        st = None
+    if st is not None and st.get("kind") == "login":
+        return _login_callback(request, db, code, st, error)
+    if state and st is None:
         return RedirectResponse(f"{base}?error=invalid_state")
+    if error or not code or not state:
+        return RedirectResponse(f"{base}?error={quote(error or 'authorization_cancelled')}")
+    if not _same_secret(request.cookies.get(CONNECT_BIND_COOKIE), st.get("bind", "")):
+        resp = RedirectResponse(f"{base}?error={quote('This connection link did not start in this browser. Please click Connect Gmail again.')}")
+        resp.delete_cookie(CONNECT_BIND_COOKIE, path="/api")
+        return resp
     try:
         tok = gclient.exchange_code(code, creds=get_creds(db, st["org"]))
         email = gclient.email_from_id_token(tok.get("id_token", ""))
         if not email:
-            from ..services.gmail.client import GmailClient
             raise gclient.GmailApiError("could not determine the Gmail address")
         gmail.connect_account(db, st["org"], email, tok)
     except Exception as e:
-        return RedirectResponse(f"{base}?error={str(e)[:120]}")
-    return RedirectResponse(f"{base}?connected=1")
+        db.rollback()
+        resp = RedirectResponse(f"{base}?error={quote(str(e)[:120])}")
+    else:
+        resp = RedirectResponse(f"{base}?connected=1")
+    resp.delete_cookie(CONNECT_BIND_COOKIE, path="/api")
+    return resp
 
 
 @router.post("/gmail/disconnect", tags=["gmail"])
@@ -186,7 +234,7 @@ def gmail_sync_now(ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)
 
 
 class GmailConfigIn(BaseModel):
-    sync_frequency_seconds: int = 120
+    sync_frequency_seconds: int = gmail.DEFAULT_SYNC_SECONDS
     labels: list[str] = []
     sender_filters: list[str] = []
     subject_filters: list[str] = []
@@ -195,8 +243,8 @@ class GmailConfigIn(BaseModel):
 
 @router.put("/gmail/config", tags=["gmail"])
 def gmail_put_config(body: GmailConfigIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
-    if body.sync_frequency_seconds < 30:
-        raise HTTPException(422, "sync frequency must be at least 30 seconds")
+    if body.sync_frequency_seconds < gmail.MIN_SYNC_SECONDS:
+        raise HTTPException(422, f"sync frequency must be at least {gmail.MIN_SYNC_SECONDS} seconds")
     if body.processing_start_date:
         from datetime import date
         try:

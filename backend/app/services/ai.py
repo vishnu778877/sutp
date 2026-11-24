@@ -10,7 +10,10 @@ import re
 from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 from ..fields import FIELDS, FIELD_KEYS
-from .llm.providers import LLMClient, LLMError, LLMResult
+from .llm.providers import LLMClient, LLMError, LLMResult, LLMTruncated
+
+DEFAULT_MAX_TOKENS = 8000
+RETRY_MAX_TOKENS = 30000  # second attempt when the first reply was cut off (Gemini 2.5 / Claude / GPT-4-class models allow this)
 
 CATEGORIES = ["NEW_LOAD", "MULTIPLE_LOADS", "LOAD_UPDATE", "LOAD_CANCELLATION", "RATE_CONFIRMATION",
               "GENERAL_FREIGHT_COMMUNICATION", "NON_LOAD_EMAIL", "UNKNOWN_NEEDS_REVIEW"]
@@ -132,10 +135,22 @@ def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, d
 def _call_validated(llm: LLMClient, system: str, user: str, model: type[BaseModel]):
     schema = model.model_json_schema()
     sys_full = system + "\nRespond with a single JSON object matching this JSON Schema:\n" + _compact_schema(schema)
-    err = None
-    for attempt in range(2):
+    err, max_tokens = None, DEFAULT_MAX_TOKENS
+    for attempt in range(3):
         prompt = user if err is None else user + f"\n\nYour previous reply failed validation: {err}\nReturn corrected JSON only."
-        res = llm.generate_json(sys_full, prompt, schema)
+        try:
+            res = llm.generate_json(sys_full, prompt, schema, max_tokens=max_tokens)
+        except LLMTruncated:
+            # a long multi-load email can need more output than the default: retry with a bigger limit, never parse a cut-off reply
+            if max_tokens >= RETRY_MAX_TOKENS or attempt == 2:
+                raise LLMError("the email produced more extracted data than the model can return in one reply")
+            max_tokens, err = RETRY_MAX_TOKENS, None
+            continue
+        except LLMError as e:
+            if "malformed JSON" not in str(e) and "did not return JSON" not in str(e):
+                raise  # HTTP/auth/quota errors are for the job queue to retry later
+            err = f"it was not valid JSON ({str(e)[:200]})"
+            continue
         try:
             return model.model_validate(res.data), res
         except ValidationError as e:

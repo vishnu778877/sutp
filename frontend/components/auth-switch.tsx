@@ -16,9 +16,29 @@ export default function AuthSwitch() {
   const [fullName, setFullName] = useState("");
   const [org, setOrg] = useState("");
 
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+
   useEffect(() => {
-    if (tokenStore.get()) router.replace("/dashboard");
+    if (tokenStore.get()) { router.replace("/dashboard"); return; }
+    const e = new URLSearchParams(window.location.search).get("error");
+    if (e) setError(e);
+    api.get<{ google: boolean }>("/auth/providers").then((p) => setGoogleEnabled(p.google)).catch(() => {});
   }, [router]);
+
+  const googleButton = googleEnabled ? (
+    <>
+      <a className="google-btn" href="/api/auth/google/start">
+        <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden>
+          <path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z" />
+          <path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.5 5.8c4.4-4.1 7.1-10.1 7.1-17.5z" />
+          <path fill="#FBBC05" d="M10.5 28.7A14.5 14.5 0 0 1 9.5 24c0-1.6.3-3.2.8-4.7l-7.9-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.6 10.8l7.9-6.1z" />
+          <path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.5-5.8c-2.1 1.4-4.9 2.3-8.4 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z" />
+        </svg>
+        Continue with Google
+      </a>
+      <p className="google-note">Signs you in and connects your Gmail inbox (read-only).</p>
+    </>
+  ) : null;
 
   function switchMode(signUp: boolean) {
     setIsSignUp(signUp);
@@ -436,6 +456,9 @@ export default function AuthSwitch() {
         .auth-switch .form-error { color: #c0392b; font-size: 0.85rem; max-width: 380px; width: 100%; text-align: center; margin: 2px 0; }
         .auth-switch .btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; box-shadow: none; }
         .auth-switch .btn.solid { display: inline-block; }
+        .auth-switch .google-btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; width: 100%; max-width: 380px; height: 49px; margin-top: 10px; border: 1px solid #d0d5dd; border-radius: 49px; background: #fff; color: #333; font-weight: 600; font-size: 0.95rem; text-decoration: none; }
+        .auth-switch .google-btn:hover { background: #f6f7f9; }
+        .auth-switch .google-note { color: #666; font-size: 0.8rem; margin-top: 6px; }
       `}</style>
 
       <div className={isSignUp ? "container sign-up-mode" : "container"}>
@@ -455,6 +478,7 @@ export default function AuthSwitch() {
               </div>
               {!isSignUp && error && <p className="form-error" role="alert">{error}</p>}
               <button type="submit" className="btn solid" disabled={busy}>{busy && !isSignUp ? "Signing in…" : "Login"}</button>
+              {googleButton}
             </form>
 
             <form className="sign-up-form" onSubmit={(e) => submit(e, "register")} inert={!isSignUp}>
@@ -481,6 +505,7 @@ export default function AuthSwitch() {
               </div>
               {isSignUp && error && <p className="form-error" role="alert">{error}</p>}
               <button type="submit" className="btn" disabled={busy}>{busy && isSignUp ? "Creating…" : "Sign up"}</button>
+              {googleButton}
             </form>
           </div>
         </div>

@@ -27,6 +27,15 @@ DEFAULT_MAPPING = {
     "option_keywords": {"hazmat": 2, "tarp": 1, "tarped": 1, "team": 5, "expedited": 11, "pallet exchange": 3},
 }
 
+def truckstop_load_number(org_id, internal_load_id: str) -> str:
+    """The `loadNumber` we send to Truckstop, which is also what reconciliation searches for. Internal ids restart at
+    LD-000001 per organization, but organizations (and a fresh database) can share one Truckstop account, so a short
+    organization prefix keeps the number unique there."""
+    return f"{str(org_id).replace('-', '')[:4].upper()}-{internal_load_id}"
+
+
+DIMENSION_INTEGER_FIELDS = ("palletCount", "pieceCount")  # Truckstop: "Input string '22.0' is not a valid integer"
+
 # JSON Schema for the request body, derived from the documented example/structure.
 PAYLOAD_SCHEMA = {
     "type": "object",
@@ -54,8 +63,9 @@ PAYLOAD_SCHEMA = {
                     "earlyDateTime": {"type": "string"}, "lateDateTime": {"type": "string"},
                     "location": {
                         "type": "object", "required": ["city", "state", "countryCode"], "additionalProperties": False,
-                        "properties": {k: {"type": "string"} for k in
-                                       ("locationName", "city", "state", "streetAddress1", "streetAddress2", "countryCode", "postalCode")}},
+                        "properties": {**{k: {"type": "string"} for k in
+                                          ("locationName", "city", "state", "streetAddress1", "streetAddress2", "postalCode")},
+                                       "countryCode": {"enum": ["USA", "MEX", "CAN"]}}},
                     "contactName": {"type": "string"}, "contactPhone": {"type": "string"},
                     "stopNotes": {"type": "string"}, "referenceNumbers": {"type": "array", "items": {"type": "string"}},
                 }}},
@@ -68,8 +78,9 @@ PAYLOAD_SCHEMA = {
                 "type": "object", "required": ["amount", "currencyCode"], "additionalProperties": False,
                 "properties": {"amount": {"type": "number", "minimum": 0}, "currencyCode": {"type": "string"}}}}},
         "Dimensional": {"type": "object", "additionalProperties": False,
-                        "properties": {k: {"type": "number", "minimum": 0} for k in
-                                       ("length", "width", "height", "weight", "palletCount", "pieceCount", "cube")}},
+                        "properties": {**{k: {"type": "number", "minimum": 0} for k in
+                                          ("length", "width", "height", "weight", "cube")},
+                                       **{k: {"type": "integer", "minimum": 0} for k in DIMENSION_INTEGER_FIELDS}}},
         "LoadActionAttributes": {"type": "object", "required": ["loadActionId", "loadActionOption"],
                                  "additionalProperties": False,
                                  "properties": {"loadActionId": {"type": "string"}, "loadActionOption": {"type": "string"}}},
@@ -125,9 +136,18 @@ def map_options(*texts: str | None, mapping: dict) -> list[int]:
     blob = " ".join(_clean(t) for t in texts if t)
     ids = []
     for kw, oid in mapping["option_keywords"].items():
-        if re.search(rf"\b{re.escape(kw)}\b", blob) and oid not in ids:
+        # a keyword counts unless negated right before it ("no tarp needed", "not hazmat", "without team")
+        if re.search(rf"(?<!\bno )(?<!\bnot )(?<!\bwithout )(?<!\bnon )(?<!\bnon-)\b{re.escape(kw)}\b", blob) and oid not in ids:
             ids.append(oid)
     return ids
+
+
+COUNTRY_CODES = {"US": "USA", "USA": "USA", "CA": "CAN", "CAN": "CAN", "MX": "MEX", "MEX": "MEX"}
+
+
+def country_code(value: str | None) -> str:
+    """Truckstop accepts only USA / MEX / CAN (3 letters); internal data uses ISO-2. Blank defaults to USA."""
+    return COUNTRY_CODES.get((value or "US").strip().upper(), (value or "").strip().upper())
 
 
 def _dt(date: str, t: str) -> str:
@@ -170,7 +190,7 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
     ):
         pre = kind + "_"
         loc: dict[str, Any] = {"city": flat.get(pre + "city"), "state": flat.get(pre + "state"),
-                               "countryCode": flat.get(pre + "country") or "US"}
+                               "countryCode": country_code(flat.get(pre + "country"))}
         for k, src in (("locationName", "company"), ("streetAddress1", "address"), ("postalCode", "zip")):
             if flat.get(pre + src):
                 loc[k] = flat[pre + src]
@@ -205,7 +225,7 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
     for src, dst in (("weight", "weight"), ("length", "length"), ("width", "width"), ("height", "height"),
                      ("pallet_count", "palletCount"), ("piece_count", "pieceCount")):
         if flat.get(src) is not None:
-            dim[dst] = float(flat[src])
+            dim[dst] = int(flat[src]) if dst in DIMENSION_INTEGER_FIELDS else float(flat[src])  # Truckstop rejects 22.0 for counts
     if dim:
         payload["Dimensional"] = dim
     notes = "\n".join(x for x in (flat.get("load_notes"), flat.get("special_instructions")) if x)
