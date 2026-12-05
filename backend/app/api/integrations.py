@@ -382,7 +382,7 @@ class LLMIn(BaseModel):
 
 def _llm_dict(c: LLMConfiguration):
     return {"id": str(c.id), "label": c.label, "provider": c.provider, "model": c.model, "base_url": c.base_url,
-            "api_key_masked": c.api_key_masked, "is_active": c.is_active, "created_at": c.created_at}
+            "api_key_masked": c.api_key_masked, "is_active": c.is_active, "is_fallback": c.is_fallback, "created_at": c.created_at}
 
 
 def _validate_llm(body: LLMIn):
@@ -449,7 +449,28 @@ def llm_activate(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(
     for o in db.scalars(select(LLMConfiguration).where(LLMConfiguration.org_id == ctx.org_id, LLMConfiguration.is_active.is_(True))):
         o.is_active = False
     db.flush()
-    c.is_active = True
+    c.is_active, c.is_fallback = True, False  # the active provider cannot also be the backup
+    return _llm_dict(c)
+
+
+@router.post("/llm/configs/{cid}/fallback", tags=["llm"])
+def llm_set_fallback(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    """Make this provider the backup: used automatically when the active provider fails (rate limit, outage, bad key...)."""
+    c = _cfg(db, ctx, cid)
+    if c.is_active:
+        raise HTTPException(422, "The active provider cannot also be the backup. Activate a different provider first.")
+    for o in db.scalars(select(LLMConfiguration).where(LLMConfiguration.org_id == ctx.org_id, LLMConfiguration.is_fallback.is_(True))):
+        o.is_fallback = False
+    db.flush()
+    c.is_fallback = True
+    log_activity(db, ctx.org_id, "llm_backup_set", "integration", str(c.id), f"Backup AI provider set: {c.provider}/{c.model}", actor=ctx.user.email)
+    return _llm_dict(c)
+
+
+@router.delete("/llm/configs/{cid}/fallback", tags=["llm"])
+def llm_clear_fallback(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    c = _cfg(db, ctx, cid)
+    c.is_fallback = False
     return _llm_dict(c)
 
 

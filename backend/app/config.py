@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_api_key: str = ""
     llm_base_url: str = ""
+    # optional backup, used automatically when the main provider fails (rate limit, outage, bad key ...)
+    llm_fallback_provider: str = ""
+    llm_fallback_model: str = ""
+    llm_fallback_api_key: str = ""
+    llm_fallback_base_url: str = ""  # e.g. https://api.groq.com/openai/v1 for provider openai_compatible
     truckstop_environment: str = "integration"  # integration (staging) | production
     truckstop_client_id: str = ""
     truckstop_client_secret: str = ""

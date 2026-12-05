@@ -32,6 +32,13 @@ function Providers() {
     try { await api.post(`/llm/configs/${c.id}/activate`); toast.push("success", `${c.label} is now active`); configs.reload(); }
     catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(null); }
   }
+  async function setBackup(c: LlmConfig, on: boolean) {
+    setBusy(`b${c.id}`);
+    try {
+      if (on) await api.post(`/llm/configs/${c.id}/fallback`); else await api.del(`/llm/configs/${c.id}/fallback`);
+      toast.push("success", on ? `${c.label} is now the backup` : `${c.label} is no longer the backup`); configs.reload();
+    } catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(null); }
+  }
   async function test(c: LlmConfig) {
     setBusy(`t${c.id}`);
     try { const r = await api.post<{ ok: boolean; message: string }>(`/llm/configs/${c.id}/test`); setResults((x) => ({ ...x, [c.id]: r })); }
@@ -55,19 +62,20 @@ function Providers() {
       <Card title="AI providers" padded={false}
         actions={<Button size="sm" disabled={!isAdmin} icon={<Plus className="h-4 w-4" />} onClick={() => { setEdit(null); setOpen(true); }}>Add provider</Button>}>
         {configs.loading && !configs.data ? <Skeleton className="m-4 h-24" /> : list.length === 0 ? (
-          <EmptyState title="No AI providers configured" message="Add your own OpenAI, Anthropic, Gemini or OpenAI-compatible API key to enable extraction." />
+          <EmptyState title="No AI providers configured" message="Add your own OpenAI, Anthropic, Gemini or OpenAI-compatible API key to enable extraction. Add a second provider and mark it as the backup to keep working if the first one hits a limit or goes down." />
         ) : (
           <ul className="divide-y divide-slate-100">
             {list.map((c) => (
               <li key={c.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0">
-                  <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-900">{c.label}{c.is_active ? <Badge tone="green">Active</Badge> : <Badge>Inactive</Badge>}</p>
+                  <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-900">{c.label}{c.is_active ? <Badge tone="green">Active</Badge> : c.is_fallback ? <Badge tone="blue">Backup</Badge> : <Badge>Inactive</Badge>}</p>
                   <p className="text-xs text-slate-600">{label(c.provider)} · {c.model} · key {c.api_key_masked}{c.base_url && ` · ${c.base_url}`}</p>
                   {results[c.id] && <p className={`mt-1 text-xs ${results[c.id].ok ? "text-emerald-800" : "text-red-700"}`}>{results[c.id].ok ? "Test passed: " : "Test failed: "}{results[c.id].message}</p>}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" variant="secondary" icon={<PlayCircle className="h-4 w-4" />} loading={busy === `t${c.id}`} onClick={() => test(c)}>Test</Button>
                   {!c.is_active && <Button size="sm" disabled={!isAdmin} icon={<Power className="h-4 w-4" />} loading={busy === `a${c.id}`} onClick={() => activate(c)}>Activate</Button>}
+                  {!c.is_active && <Button size="sm" variant="secondary" disabled={!isAdmin} loading={busy === `b${c.id}`} onClick={() => setBackup(c, !c.is_fallback)}>{c.is_fallback ? "Remove backup" : "Use as backup"}</Button>}
                   <Button size="sm" variant="secondary" disabled={!isAdmin} onClick={() => { setEdit(c); setOpen(true); }}>Edit</Button>
                   <Button size="sm" variant="danger" disabled={!isAdmin} icon={<Trash2 className="h-4 w-4" />} onClick={() => setDel(c)}>Delete</Button>
                 </div>

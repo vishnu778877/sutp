@@ -103,7 +103,7 @@ export interface TruckstopReference {
 export interface LlmProviderInfo { key: "openai" | "anthropic" | "gemini" | "openai_compatible"; label: string; needs_base_url: boolean }
 export interface LlmConfig {
   id: string; label: string; provider: LlmProviderInfo["key"]; model: string; base_url: string | null;
-  api_key_masked: string; is_active: boolean; created_at: string;
+  api_key_masked: string; is_active: boolean; is_fallback: boolean; created_at: string;
 }
 
 export interface Rules {

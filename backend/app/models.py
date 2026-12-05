@@ -342,7 +342,8 @@ class AutomationRule(Base, TimestampMixin):
 
 class LLMConfiguration(Base, TimestampMixin):
     __tablename__ = "llm_configurations"
-    __table_args__ = (Index("uq_llm_active", "org_id", unique=True, postgresql_where=text("is_active")),)
+    __table_args__ = (Index("uq_llm_active", "org_id", unique=True, postgresql_where=text("is_active")),
+                      Index("uq_llm_fallback", "org_id", unique=True, postgresql_where=text("is_fallback")))
     id: Mapped[uuid.UUID] = _pk()
     org_id: Mapped[uuid.UUID] = _org()
     label: Mapped[str] = mapped_column(String(100))
@@ -352,6 +353,7 @@ class LLMConfiguration(Base, TimestampMixin):
     api_key_enc: Mapped[str] = mapped_column(Text)
     api_key_masked: Mapped[str] = mapped_column(String(20), default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_fallback: Mapped[bool] = mapped_column(Boolean, default=False)  # backup provider used when the active one fails
 
 
 class ActivityLog(Base):

@@ -40,6 +40,16 @@ def _seed_llm(db: Session, org_id) -> bool:
                             api_key_masked=mask(s.llm_api_key) or "", is_active=True))
     db.flush()
     log_activity(db, org_id, "llm_seeded_from_env", "integration", None, f"AI provider set from server settings: {s.llm_provider}/{s.llm_model}")
+    if s.llm_fallback_provider and s.llm_fallback_model and s.llm_fallback_api_key:
+        if s.llm_fallback_provider not in {p["key"] for p in PROVIDERS}:
+            log.warning("LLM_FALLBACK_PROVIDER=%r is not a known provider; ignoring the env backup", s.llm_fallback_provider)
+        else:
+            db.add(LLMConfiguration(org_id=org_id, label="Server backup", provider=s.llm_fallback_provider, model=s.llm_fallback_model,
+                                    base_url=s.llm_fallback_base_url or None, api_key_enc=encrypt(s.llm_fallback_api_key),
+                                    api_key_masked=mask(s.llm_fallback_api_key) or "", is_active=False, is_fallback=True))
+            db.flush()
+            log_activity(db, org_id, "llm_backup_seeded_from_env", "integration", None,
+                         f"Backup AI provider set from server settings: {s.llm_fallback_provider}/{s.llm_fallback_model}")
     return True
 
 

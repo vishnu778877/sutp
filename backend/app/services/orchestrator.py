@@ -82,6 +82,7 @@ def process_message(db: Session, message_id) -> dict:
                                "refers_to": cls.refers_to_customer_reference, "forward_or_reply": cls.is_forward_or_reply}
     log_activity(db, org_id, "email_classified", "email", str(msg.id), f"'{msg.subject[:80]}' -> {cls.category}",
                  meta={"confidence": cls.confidence})
+    _log_ai_fallback(db, msg, llm)
 
     if cls.category in ("NON_LOAD_EMAIL", "GENERAL_FREIGHT_COMMUNICATION") or not cls.is_freight_related:
         msg.status = "IGNORED"
@@ -102,16 +103,29 @@ def process_message(db: Session, message_id) -> dict:
         ext, eres, dropped = ai.Extraction(), None, []
     else:
         ext, eres, dropped = ai.extract_loads(llm, subject=msg.subject, sender=msg.sender, received=received, docs=docs)
+    _log_ai_fallback(db, msg, llm)
+    used_cfg = getattr(llm, "last_cfg", llm_cfg)  # the provider that really answered (differs from llm_cfg after a fallback)
     created = []
     loads_data = ext.loads or [ai.ExtractedLoad()]  # never lose a freight email silently
     for idx, ld in enumerate(loads_data):
         created.append(_create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, empty=not ext.loads,
-                                                    llm_cfg=llm_cfg, raw=eres.data if eres else {}, dropped=dropped,
+                                                    llm_cfg=used_cfg, raw=eres.data if eres else {}, dropped=dropped,
                                                     usage=eres.usage if eres else {}))
     msg.status = "PROCESSED"
     for load in created:
         enqueue(db, "validate_load", {"load_id": str(load.id)}, org_id=org_id, dedupe_key=f"validate:{load.id}")
     return {"classification": cls.category, "loads": len(created)}
+
+
+def _log_ai_fallback(db, msg, llm) -> None:
+    """Record (once per event) that the backup AI provider handled part of this email."""
+    events, llm_events = [], getattr(llm, "events", None)
+    while llm_events:
+        events.append(llm_events.pop(0))
+    for ev in events:
+        text = f"Main AI provider {ev['from']} failed, so {ev['to']} handled '{msg.subject[:60]}' ({ev['reason'][:120]})"
+        log_activity(db, msg.org_id, "ai_fallback_used", "email", str(msg.id), text, meta=ev)
+        notify(db, msg.org_id, "integration", "AI backup provider used", text[:300], dedupe_key=f"ai_fallback:{msg.org_id}")
 
 
 def _find_existing_loads(db, msg, cls) -> list[Load]:

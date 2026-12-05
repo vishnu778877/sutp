@@ -79,7 +79,15 @@ class LLMClient:
         base = (self.base_url or "https://api.openai.com/v1").rstrip("/")
         body = {"model": self.model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "response_format": {"type": "json_object"}}
-        j = self._post(f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}, body)
+        url, headers = f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            j = self._post(url, headers, body)
+        except LLMError as e:
+            # Some OpenAI-compatible hosts (e.g. Groq) reject a reply in strict JSON mode ("Failed to generate JSON") or do not
+            # support response_format at all. The prompt already demands JSON and extract_json() tolerates code fences, so retry once without it.
+            if not any(x in str(e) for x in ("Failed to generate JSON", "json_validate_failed", "response_format")):
+                raise
+            j = self._post(url, headers, {k: v for k, v in body.items() if k != "response_format"})
         try:
             choice = j["choices"][0]
             text = choice["message"]["content"]
