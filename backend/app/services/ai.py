@@ -96,9 +96,11 @@ def _build_user(subject: str, sender: str, received: str, docs: list[dict]) -> s
     return "\n\n".join(parts)
 
 
-def classify_email(llm: LLMClient, *, subject: str, sender: str, received: str, body: str, attachment_names: list[str]
-                   ) -> tuple[Classification, LLMResult]:
-    user = _build_user(subject, sender, received, [{"id": "email_body", "text": body[:20000]}])
+def classify_email(llm: LLMClient, *, subject: str, sender: str, received: str, body: str, attachment_names: list[str],
+                   attachment_docs: list[dict] | None = None) -> tuple[Classification, LLMResult]:
+    # include the start of each attachment (PDF/sheet/screenshot text): many freight emails say only "see attached"
+    docs = [{"id": "email_body", "text": body[:20000]}] + [{"id": d["id"], "text": d["text"][:3000]} for d in (attachment_docs or [])]
+    user = _build_user(subject, sender, received, docs)
     if attachment_names:
         user += "\n\nAttachment filenames: " + ", ".join(attachment_names)
     return _call_validated(llm, CLASSIFY_SYSTEM, user, Classification)

@@ -52,3 +52,20 @@ class FallbackLLM:
                                     "to": f"{cfg.provider}/{cfg.model}", "reason": why[:200]})
             return res
         raise LLMError("; ".join(f"{c.provider}/{c.model}: {m[:160]}" for c, m in errors))
+
+    def read_image(self, data, mime, max_tokens=4000):
+        order = [(self.primary, self.primary_cfg), (self.backup, self.backup_cfg)]
+        if self._cooling(self.primary_cfg):
+            order.reverse()
+        errors = []
+        for client, cfg in order:
+            try:
+                text = client.read_image(data, mime, max_tokens)
+            except LLMError as e:
+                if _infrastructure_failure(str(e)):
+                    _cooldown_until[str(cfg.id)] = time.monotonic() + COOLDOWN_SECONDS
+                errors.append((cfg, str(e)))
+                continue
+            self.last_cfg = cfg
+            return text
+        raise LLMError("; ".join(f"{c.provider}/{c.model}: {m[:160]}" for c, m in errors))

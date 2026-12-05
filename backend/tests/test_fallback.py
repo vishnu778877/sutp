@@ -186,3 +186,20 @@ def test_env_backup_is_seeded_next_to_the_env_primary(monkeypatch):
         assert rows["Server backup"].base_url == "https://api.groq.com/openai/v1"
         client, used = active_llm(db, org_id)
         assert isinstance(client, FallbackLLM) and client.backup_cfg.model == "openai/gpt-oss-120b"
+
+
+def test_read_image_gemini_and_openai_shapes():
+    import httpx
+    from app.services.llm.providers import LLMClient
+    seen = {}
+
+    def handler(req):
+        seen["url"], seen["body"] = str(req.url), req.content.decode()
+        if "generativelanguage" in seen["url"]:
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "Dallas | Atlanta"}]}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Dallas | Atlanta"}}]})
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    g = LLMClient("gemini", "gemini-3.1-flash-lite", "k", http=http)
+    assert g.read_image(b"\x89PNGxx", "image/png") == "Dallas | Atlanta" and "inlineData" in seen["body"]
+    o = LLMClient("openai_compatible", "m", "k", base_url="https://x.test/v1", http=http)
+    assert o.read_image(b"\x89PNGxx", "image/png") == "Dallas | Atlanta" and "image_url" in seen["body"]

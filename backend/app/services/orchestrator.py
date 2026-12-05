@@ -6,6 +6,7 @@ post the same load twice:
   2. call Truckstop (no transaction open)
   3. lock again, record the outcome (commit)
 """
+from pathlib import Path
 import logging
 import uuid
 from datetime import date, timedelta
@@ -63,10 +64,23 @@ def process_message(db: Session, message_id) -> dict:
 
     # attachments -> text
     docs = [{"id": "email_body", "text": msg.body_text[:documents.MAX_TEXT_CHARS]}]
+    images_read = 0
     for att in msg.attachments:
         if att.extraction_status == "PENDING" and att.storage_key:
             try:
-                att.extracted_text = documents.extract_text(att.filename, documents.get_storage().get(att.storage_key))
+                data = documents.get_storage().get(att.storage_key)
+                ext = Path(att.filename.lower()).suffix
+                if ext in documents.IMAGE_MIME:
+                    if len(data) < documents.MIN_IMAGE_BYTES or images_read >= documents.MAX_IMAGES_PER_EMAIL:
+                        att.extraction_status, att.extraction_error = "SKIPPED", "image too small (logo/icon) or too many images"
+                        continue
+                    images_read += 1
+                    att.extracted_text = llm.read_image(data, documents.IMAGE_MIME[ext])[:documents.MAX_TEXT_CHARS]
+                    if len(att.extracted_text) < 5:
+                        att.extraction_status, att.extraction_error = "SKIPPED", "no readable text in image"
+                        continue
+                else:
+                    att.extracted_text = documents.extract_text(att.filename, data)
                 att.extraction_status = "DONE"
             except Exception as e:
                 att.extraction_status, att.extraction_error = "FAILED", str(e)[:500]
@@ -76,7 +90,8 @@ def process_message(db: Session, message_id) -> dict:
 
     received = msg.received_at.isoformat()
     cls, cres = ai.classify_email(llm, subject=msg.subject, sender=msg.sender, received=received, body=msg.body_text,
-                                  attachment_names=[a.filename for a in msg.attachments])
+                                  attachment_names=[a.filename for a in msg.attachments],
+                                  attachment_docs=docs[1:])
     msg.classification = cls.category
     msg.classification_meta = {"confidence": cls.confidence, "reasoning": cls.reasoning, "is_freight": cls.is_freight_related,
                                "refers_to": cls.refers_to_customer_reference, "forward_or_reply": cls.is_forward_or_reply}

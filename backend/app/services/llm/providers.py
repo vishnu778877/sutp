@@ -139,6 +139,40 @@ class LLMClient:
         u = j.get("usageMetadata", {})
         return LLMResult(extract_json(text), {"input": u.get("promptTokenCount"), "output": u.get("candidatesTokenCount")}, text)
 
+    def read_image(self, data: bytes, mime: str, max_tokens: int = 4000) -> str:
+        """Transcribe the text in a screenshot/photo (vision model). Returns plain text; the result is then treated like any
+        other document, i.e. it only ever reaches the schema-validated extraction step."""
+        import base64
+        b64 = base64.b64encode(data).decode()
+        prompt = ("Transcribe ALL text visible in this image exactly as written, keeping table rows on separate lines with ' | ' "
+                  "between columns. Output only the transcription, no commentary. If there is no readable text, output NOTHING.")
+        try:
+            if self.provider == "gemini":
+                base = (self.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+                body = {"contents": [{"role": "user", "parts": [{"text": prompt}, {"inlineData": {"mimeType": mime, "data": b64}}]}],
+                        "generationConfig": {"maxOutputTokens": max_tokens + GEMINI_THINKING_HEADROOM}}
+                m = self.model.lower()
+                if m.startswith("gemini-2.5-"):
+                    body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 128 if "pro" in m else 0}
+                j = self._post(f"{base}/v1beta/models/{self.model}:generateContent", {"x-goog-api-key": self.api_key}, body)
+                cand = j["candidates"][0]
+                return "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])).strip()
+            if self.provider == "anthropic":
+                base = (self.base_url or "https://api.anthropic.com").rstrip("/")
+                body = {"model": self.model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}, {"type": "text", "text": prompt}]}]}
+                j = self._post(f"{base}/v1/messages", {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}, body)
+                return "".join(b.get("text", "") for b in j.get("content", []) if b.get("type") == "text").strip()
+            base = (self.base_url or "https://api.openai.com/v1").rstrip("/")
+            body = {"model": self.model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
+            j = self._post(f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}, body)
+            return (j["choices"][0]["message"]["content"] or "").strip()
+        except httpx.HTTPError as e:
+            raise LLMError(f"{self.provider} request failed: {e}") from e
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"{self.provider} returned no image transcription") from e
+
     def test(self) -> str:
         r = self.generate_json("Reply with JSON only.", 'Return {"ok": true}.', None, max_tokens=50)
         if r.data.get("ok") is not True:

@@ -8,7 +8,10 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from ..config import get_settings
 
-SUPPORTED_EXT = {".pdf", ".xlsx", ".xls", ".csv", ".docx"}
+IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+SUPPORTED_EXT = {".pdf", ".xlsx", ".xls", ".csv", ".docx", *IMAGE_MIME}
+MIN_IMAGE_BYTES = 6_000     # smaller images are logos/tracking pixels/signature icons, not a load screenshot
+MAX_IMAGES_PER_EMAIL = 5
 MAX_TEXT_CHARS = 60_000
 
 
