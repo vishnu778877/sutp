@@ -59,6 +59,8 @@ short exact quote from the documents. verdict = "flag" if there is any error, el
 
 def _docs(msg: GmailMessage) -> list[dict]:
     docs = [{"id": "email_body", "text": msg.body_text[:MAX_DOC_CHARS]}]
+    if (msg.subject or "").strip():  # "Hot shot option Coaldale AB to Franklin MN": the route can be only in the subject
+        docs.append({"id": "email_subject", "text": msg.subject})
     for a in msg.attachments:
         if a.extraction_status == "DONE" and a.extracted_text:
             docs.append({"id": f"attachment:{a.filename}", "text": a.extracted_text[:MAX_DOC_CHARS]})

@@ -14,9 +14,58 @@ from app.state_machine import InvalidTransition, can_transition
 
 
 # ---------- normalization ----------
-@pytest.mark.parametrize("raw,exp", [("40,000 lbs", 40000), ("40k", 40000), ("18 tons", 36000), (45000, 45000), ("TBD", None)])
+@pytest.mark.parametrize("raw,exp", [("40,000 lbs", 40000), ("40k", 40000), ("18 tons", 36000), (45000, 45000), ("TBD", None),
+                                     ("3 831.80 Lbs", 3831.8), ("46,000lbs", 46000), ("1500lbs", 1500), ("12 500 lbs", 12500)])
 def test_weight(raw, exp):
     assert n.norm_weight(raw) == exp
+
+
+@pytest.mark.parametrize("raw,exp", [("today or tomorrow", "2026-12-09"), ("Ready today or tomorrow", "2026-12-09"),
+                                     ("by end of week", "2026-12-11"), ("PU by end of week", "2026-12-11"),
+                                     ("end of the week", "2026-12-11"), ("Friday or Monday", "2026-12-11")])
+def test_either_or_and_end_of_week_dates(raw, exp):
+    assert n.norm_date(raw, date(2026, 12, 9)) == exp  # a Wednesday
+
+
+def _c(v, conf=0.95):
+    return {"value": v, "source": "email_body", "confidence": conf, "evidence": str(v)}
+
+
+def test_email_wide_statements_are_joined_not_a_conflict():
+    r = n.resolve_candidates("equipment_requirements", [_c("NO TARP!!"), _c("ALL LOADS REQUIRE DRIVER TO BRING DUNNAGE!")])
+    assert not r["conflict"] and r["value"] == "NO TARP!!; ALL LOADS REQUIRE DRIVER TO BRING DUNNAGE!"
+    r = n.resolve_candidates("load_notes", [_c("MUST MAKE PU APT"), _c("MUST MAKE PU APT MUST MAKE PU APT")])
+    assert not r["conflict"] and r["value"] == "MUST MAKE PU APT MUST MAKE PU APT"
+
+
+def test_several_reference_numbers_are_a_list_not_a_conflict():
+    r = n.resolve_candidates("customer_load_reference", [_c("180-2026-27849-0"), _c("61419335")])
+    assert not r["conflict"] and r["value"] == "180-2026-27849-0" and len(r["candidates"]) == 2
+    r = n.resolve_candidates("pickup_reference", [_c("FBA1B0BMG0V1"), _c("2J8ELY2I")])
+    assert not r["conflict"] and r["value"] == "FBA1B0BMG0V1"
+
+
+def test_same_address_written_differently_is_not_a_conflict():
+    r = n.resolve_candidates("pickup_address", [_c("150 Pulaski Street,,"), _c("150 Pulaski St,"), _c("150 Pulaski St.")])
+    assert not r["conflict"] and r["value"] == "150 Pulaski St"
+    assert n.resolve_candidates("pickup_address", [_c("150 Pulaski St"), _c("12 Main St")])["conflict"]
+    assert n.resolve_candidates("pallet_count", [_c("5"), _c("7")])["conflict"]  # real disagreements still stop the load
+
+
+def test_equipment_stated_once_for_all_loads_is_shared():
+    from app.services import ai
+    def load(**f):
+        return ai.ExtractedLoad(fields={k: [ai.Candidate(value=v, confidence=0.95, source="email_body", evidence=v)]
+                                        for k, v in f.items()})
+    ext = ai.Extraction(loads=[load(pickup_city="Gary"), load(pickup_city="Laredo"),
+                               load(pickup_city="Laredo", equipment_type="Flatbed MUST be free of defects")])
+    ai.share_email_wide_values(ext)
+    assert all(ld.fields["equipment_type"][0].value == "Flatbed MUST be free of defects" for ld in ext.loads)
+    assert ext.loads[0].fields["equipment_type"][0].confidence == 0.8
+    mixed = ai.Extraction(loads=[load(pickup_city="A", equipment_type="Van"), load(pickup_city="B", equipment_type="Reefer"),
+                                 load(pickup_city="C")])
+    ai.share_email_wide_values(mixed)
+    assert "equipment_type" not in mixed.loads[2].fields  # mixed equipment: never guess
 
 
 def test_dates_and_times():

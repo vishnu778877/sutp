@@ -112,11 +112,12 @@ def norm_number(v) -> float | None:
     mult = 1.0
     if re.search(r"\d\s*k\b", s) and "lb" not in s.replace("k", "", 1)[:0]:
         mult = 1000.0
-    m = re.search(r"-?\d[\d,]*\.?\d*", s)
+    # thousands may be grouped with commas or spaces ("40,000", "3 831.80 Lbs" from a European packing list)
+    m = re.search(r"-?\d{1,3}(?:[   ]\d{3})+(?:\.\d+)?(?![\d,])", s) or re.search(r"-?\d[\d,]*\.?\d*", s)
     if not m:
         return None
     try:
-        val = float(m.group(0).replace(",", ""))
+        val = float(re.sub(r"[,\s  ]", "", m.group(0)))
     except ValueError:
         return None
     return val * mult
@@ -175,7 +176,17 @@ def norm_date(v, ref: date | None = None) -> str | None:
         return None
     from ..timeutil import business_today
     ref = ref or business_today()
-    rel = _RELATIVE_DAY.fullmatch(s.strip().lower())
+    low = s.strip().lower()
+    alts = re.split(r"\s+or\s+", low)
+    if len(alts) > 1:  # "Ready today or tomorrow": the earliest day it can load
+        for a in alts:
+            d = norm_date(re.sub(r"^ready\s+", "", a), ref)
+            if d:
+                return d
+        return None
+    if re.fullmatch(r"(?:pu\s+|pick\s*up\s+)?(?:by\s+)?(?:the\s+)?(?:end\s+of\s+(?:the\s+)?week|eow)[.!]*", low):
+        return (ref + timedelta(days=(4 - ref.weekday()) % 7)).isoformat()  # "PU by end of week": that Friday
+    rel = _RELATIVE_DAY.fullmatch(low)
     if rel:  # "today", "tonight", "Ready" (= ready to load now), "tomorrow": relative to the day the email arrived
         return (ref + timedelta(days=1 if rel.group(1) in ("tomorrow", "tmrw", "tmr") else 0)).isoformat()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
@@ -256,6 +267,20 @@ def norm_rate_type(v):
     return s[:40]
 
 
+_STREET_WORDS = {"street": "St", "avenue": "Ave", "road": "Rd", "drive": "Dr", "boulevard": "Blvd", "lane": "Ln",
+                 "highway": "Hwy", "parkway": "Pkwy", "court": "Ct", "place": "Pl", "suite": "Ste"}
+
+
+def norm_address(v):
+    """'150 Pulaski Street,,' and '150 Pulaski St' are the same address: tidy punctuation, abbreviate street words."""
+    s = norm_text(v)
+    if not s:
+        return None
+    s = re.sub(r"\s*,\s*(,\s*)+", ", ", s).strip(" ,.;")
+    s = re.sub(r"\b(" + "|".join(_STREET_WORDS) + r")\b\.?", lambda m: _STREET_WORDS[m.group(1).lower()], s, flags=re.I)
+    return re.sub(r"\b(St|Ave|Rd|Dr|Blvd|Ln|Hwy|Pkwy|Ct|Pl|Ste)\.", r"\1", s) or None
+
+
 def norm_equipment(v, synonyms: dict[str, int] | None = None) -> str | None:
     """Keep the cleaned text; ID mapping is done in the Truckstop mapping layer (never a free string at the API)."""
     return norm_text(v)
@@ -271,6 +296,7 @@ for _p in ("pickup", "delivery"):
     NORMALIZERS.update({
         f"{_p}_state": norm_state, f"{_p}_zip": norm_zip, f"{_p}_country": norm_country,
         f"{_p}_early_time": norm_time, f"{_p}_late_time": norm_time, f"{_p}_contact_phone": norm_phone,
+        f"{_p}_address": norm_address,
     })
 
 
@@ -285,7 +311,11 @@ def raw_present(raw: Any) -> bool:
     return raw is not None and str(raw).strip() != ""
 
 
-_ALTERNATIVES = re.compile(r"_contact_(name|phone|email)$")
+# several values are a list, not a disagreement: contacts to call, and a load's several reference numbers
+# ("Shipment ID FBA1B0BMG0V1 / Amazon Reference 2J8ELY2I", "PTMX # 61419335 / Load ID 180-2026-27849-0")
+_ALTERNATIVES = re.compile(r"_contact_(name|phone|email)$|^customer_load_reference$|_reference$")
+# free-text fields where every statement applies ("NO TARP!!" + "ALL LOADS REQUIRE DRIVER TO BRING DUNNAGE!"): join them
+_COMBINE = {"equipment_requirements", "special_instructions", "load_notes", "rate_notes"}
 
 
 def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None) -> dict:
@@ -304,6 +334,15 @@ def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None
     distinct = {}
     for c in usable:
         distinct.setdefault(str(c["value"]).lower(), []).append(c)
+    if len(distinct) > 1 and key in _COMBINE:
+        parts = []
+        for c in usable:  # in the order given: the load's own line first, then the email-wide statements
+            if not any(str(c["value"]).lower() in p.lower() for p in parts):
+                parts = [p for p in parts if p.lower() not in str(c["value"]).lower()] + [str(c["value"])]
+        cl = [{"value": c["value"], "source": c.get("source"), "confidence": c.get("confidence"), "evidence": c.get("evidence")}
+              for c in usable]
+        return {"value": "; ".join(parts), "confidence": min(c.get("confidence") or 0 for c in usable),
+                "source": usable[0].get("source"), "evidence": usable[0].get("evidence"), "conflict": False, "candidates": cl}
     if len(distinct) > 1 and _ALTERNATIVES.search(key):
         # "Contact: Luis 949-835-0242 / Flavio 949-835-0246" lists people to call, not a disagreement: use the first, keep all
         cl = [{"value": c["value"], "source": c.get("source"), "confidence": c.get("confidence"), "evidence": c.get("evidence")}

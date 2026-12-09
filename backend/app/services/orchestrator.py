@@ -118,7 +118,11 @@ def process_message(db: Session, message_id) -> dict:
     if cls.category == "UNKNOWN_NEEDS_REVIEW":
         ext, eres, dropped = ai.Extraction(), None, []
     else:
-        ext, eres, dropped = ai.extract_loads(llm, subject=msg.subject, sender=msg.sender, received=received, docs=docs)
+        # the subject is a source too: "Hot shot option Coaldale AB to franklin MN" may be the only place the route is written
+        subj = [{"id": "email_subject", "text": msg.subject}] if (msg.subject or "").strip() else []
+        ext, eres, dropped = ai.extract_loads(llm, subject=msg.subject, sender=msg.sender, received=received,
+                                              docs=docs[:1] + subj + docs[1:])
+        ai.share_email_wide_values(ext)
     _log_ai_fallback(db, msg, llm)
     used_cfg = getattr(llm, "last_cfg", llm_cfg)  # the provider that really answered (differs from llm_cfg after a fallback)
     created = []

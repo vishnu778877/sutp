@@ -179,6 +179,29 @@ def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, d
     return ext, res, dropped
 
 
+# values an email states once for all its loads ("*Flatbed MUST be free of defects*" under a list of lanes). The model
+# often attaches such a line only to the load printed next to it.
+EMAIL_WIDE_FIELDS = ("equipment_type",)
+
+
+def share_email_wide_values(ext: Extraction) -> None:
+    """In a multi-load email where some loads have an equipment type and others none, and every load that has one has the
+    SAME one, give it to the others too (same quote and source, confidence capped at 0.8). Emails with mixed equipment
+    (van and reefer rows) are left alone: a missing value there stays missing for a person to fill."""
+    if len(ext.loads) < 2:
+        return
+    for key in EMAIL_WIDE_FIELDS:
+        have = [ld for ld in ext.loads if ld.fields.get(key)]
+        missing = [ld for ld in ext.loads if not ld.fields.get(key)]
+        if not have or not missing:
+            continue
+        if len({_norm_for_match(str(c.value)) for ld in have for c in ld.fields[key]}) != 1:
+            continue
+        c = have[0].fields[key][0]
+        for ld in missing:
+            ld.fields[key] = [Candidate(value=c.value, confidence=min(c.confidence, 0.8), source=c.source, evidence=c.evidence)]
+
+
 def _call_validated(llm: LLMClient, system: str, user: str, model: type[BaseModel]):
     schema = model.model_json_schema()
     sys_full = system + "\nRespond with a single JSON object matching this JSON Schema:\n" + _compact_schema(schema)
