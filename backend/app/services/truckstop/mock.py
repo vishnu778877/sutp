@@ -19,6 +19,8 @@ class MockTruckstopClient:
         self.create_calls = 0
         self.search_calls = 0
         self.deleted: list[str] = []
+        self.delete_reasons: list[str] = []
+        self.updates: list[tuple[str, dict]] = []
         self.search_fail = False
 
     def _create(self, payload):
@@ -65,9 +67,17 @@ class MockTruckstopClient:
             raise TruckstopRejected("HTTP 404", status=404)
         return ApiResult(200, self.loads[guid])
 
+    def update_load(self, guid, body):
+        if guid not in self.loads:
+            raise TruckstopRejected("HTTP 404", status=404)
+        self.updates.append((guid, body))
+        self.loads[guid] = {**body, "loadId": guid}
+        return ApiResult(201, {**body, "loadId": guid, "loadState": {"loadStateId": 1, "loadStateDescription": "Posted"}})
+
     def delete_load(self, guid, reason, comment=""):
         self.loads.pop(guid, None)
         self.deleted.append(guid)
+        self.delete_reasons.append(reason)
         return ApiResult(204, None)
 
     def refresh_loads(self, guids):

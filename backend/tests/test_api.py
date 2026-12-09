@@ -112,7 +112,19 @@ def test_review_edit_auto_post_via_api_and_tenant_isolation(mock_ts):
     out = client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "40000"}}).json()
     assert out["load"]["status"] == S.POSTED_SUCCESSFULLY and out["load"]["truckstop_load_id"]
     assert out["field_meta"]["weight"]["source"].startswith("user_edit")
-    assert client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "1"}}).status_code == 409  # posted: locked
+    # posted: an edit is sent to Truckstop as an update of the same posting
+    assert "update_on_truckstop" in out["allowed_actions"]
+    guid = out["load"]["truckstop_load_id"]
+    upd = client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"weight": "42000", "rate": "2500"}})
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["load"]["status"] == S.POSTED_SUCCESSFULLY and upd.json()["load"]["truckstop_load_id"] == guid
+    (g, sent), = mock_ts.updates
+    assert g == guid and sent["Dimensional"]["weight"] == 42000 and sent["rateAttributes"]["postedAllInRate"]["amount"] == 2500
+    assert any("updated on Truckstop" in a["message"] for a in upd.json()["activity"])
+    # an edit that would make the load invalid is refused and changes nothing, here or on Truckstop
+    bad = client.patch(f"/api/loads/{lid}/fields", headers=h, json={"fields": {"pickup_city": None}})
+    assert bad.status_code == 422 and len(mock_ts.updates) == 1
+    assert client.get(f"/api/loads/{lid}", headers=h).json()["fields"]["pickup_city"] == "Dallas"
     # another org can neither see nor touch it
     h2, _ = register("b@other.example.com", "Other")
     assert client.get(f"/api/loads/{lid}", headers=h2).status_code == 404
@@ -120,3 +132,9 @@ def test_review_edit_auto_post_via_api_and_tenant_isolation(mock_ts):
     s = client.get("/api/dashboard/summary", headers=h).json()
     assert s["kpis"]["successfully_posted"] == 1 and s["posting_success_rate"] == 1.0
     assert client.get("/api/activity", headers=h).json()["total"] > 3
+    # booked / cancelled: delete from Truckstop with Truckstop's numeric reason code
+    assert client.post(f"/api/loads/{lid}/truckstop/delete", headers=h, json={"reason": "Booked?"}).status_code == 422
+    gone = client.post(f"/api/loads/{lid}/truckstop/delete", headers=h, json={"reason": "2", "comment": "customer cancelled"})
+    assert gone.status_code == 200 and gone.json()["load"]["status"] == S.IGNORED
+    assert mock_ts.deleted == [guid] and mock_ts.delete_reasons == ["2"]
+    assert any("Cancelled: customer cancelled" in a["message"] for a in gone.json()["activity"])

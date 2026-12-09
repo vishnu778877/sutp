@@ -310,7 +310,30 @@ def ts_status(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
             "auth_status": h["auth_status"], "health": h["health"],
             "last_success_at": integ.last_success_at if integ else None, "last_failure_at": integ.last_failure_at if integ else None,
             "post_as_user_id": integ.post_as_user_id if integ else None,
-            "client_id_masked": integ.client_id_masked if integ else None, "username": integ.username_display if integ else None}
+            "client_id_masked": integ.client_id_masked if integ else None, "username": integ.username_display if integ else None,
+            # token management (values only, never the tokens themselves)
+            "token": {"has_access_token": bool(integ and integ.access_token_enc),
+                      "access_token_expires_at": integ.access_token_expires_at if integ else None,
+                      "has_refresh_token": bool(integ and integ.refresh_token_enc)}}
+
+
+@router.post("/truckstop/token/renew", tags=["truckstop"])
+def ts_renew_token(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    """Get a fresh access token now (refresh-token grant, falling back to the password grant). Shows token handling working."""
+    db.commit()
+    try:
+        client = ts.get_client(db, ctx.org_id)
+        if getattr(client, "is_mock", False):
+            return {"ok": True, "message": "Mock adapter active (no real token).", "status": ts_status(ctx, db)}
+        client.tokens.get_access_token(force_refresh=True)
+        ok, msg = True, "New access token obtained from Truckstop."
+    except Exception as e:  # noqa: BLE001 - reported to the admin
+        ok, msg = False, f"Token renewal failed: {e}"
+    db.expire_all()
+    log_activity(db, ctx.org_id, "truckstop_token_renewed" if ok else "truckstop_token_failed", "integration", None, msg,
+                 actor=ctx.user.email)
+    db.commit()
+    return {"ok": ok, "message": msg, "status": ts_status(ctx, db)}
 
 
 @router.put("/truckstop/credentials", tags=["truckstop"])

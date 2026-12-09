@@ -48,13 +48,23 @@ def test_reconcile_failure_parks_the_load_until_its_retry_time(org, mock_ts):
         assert orch.sweep_ready_loads(db) == 1
 
 
+def test_update_sends_back_truckstop_stop_ids():
+    payload = {"loadNumber": "X", "loadStops": [{"type": 1, "sequence": 1, "location": {"city": "A"}},
+                                                {"type": 2, "sequence": 2, "location": {"city": "B"}}]}
+    current = {"loadStops": [{"id": "s2", "type": 2, "sequence": 2}, {"id": "s1", "type": 1, "sequence": 1}]}
+    body = orch._with_stop_ids(payload, current)
+    assert [s.get("id") for s in body["loadStops"]] == ["s1", "s2"] and "id" not in payload["loadStops"][0]
+    assert orch._with_stop_ids(payload, None)["loadStops"] == payload["loadStops"]
+
+
 # ---- posting again after "delete from Truckstop" ----
 def test_repost_after_delete_revives_the_posted_record(org, mock_ts):
     lid = _posted_load(org, mock_ts)
     assert status_of(lid) == S.POSTED_SUCCESSFULLY
     with session_scope() as db:
         first_guid = orch.posted_guid(db, org["org_id"], lid)
-    orch.delete_posted(org["org_id"], lid, "reason", "comment", "tester")
+    orch.delete_posted(org["org_id"], lid, "Load covered", "comment", "tester")  # old word reasons still map to a code
+    assert mock_ts.delete_reasons == ["0"]
     assert status_of(lid) == S.IGNORED
     assert orch.revalidate_and_post(org["org_id"], lid, actor="tester") == S.POSTED_SUCCESSFULLY
     with session_scope() as db:

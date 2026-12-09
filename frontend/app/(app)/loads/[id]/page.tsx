@@ -43,6 +43,17 @@ function JsonViewer({ title, value }: { title: string; value: unknown }) {
   );
 }
 
+// Truckstop delete reason codes (Load State Reason Codes). Truckstop has no "booked" code: a booked load is sent as
+// 0 (not specified) with "Booked" in the comment.
+const DELETE_REASONS = [
+  { key: "booked", label: "Booked / covered", code: "0", comment: "Booked" },
+  { key: "cancelled", label: "Cancelled by customer", code: "2", comment: "" },
+  { key: "shipper_change", label: "Shipper change", code: "3", comment: "" },
+  { key: "duplicate", label: "Duplicate / posted in error", code: "7", comment: "" },
+  { key: "expired", label: "Expired", code: "1", comment: "" },
+  { key: "other", label: "Other", code: "0", comment: "" },
+];
+
 export default function LoadDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { canWrite } = useAuth();
@@ -54,7 +65,7 @@ export default function LoadDetailPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [result, setResult] = useState<{ tone: "success" | "warning" | "error"; text: string } | null>(null);
   const [confirm, setConfirm] = useState<null | "ignore" | "delete">(null);
-  const [delReason, setDelReason] = useState("Load covered");
+  const [delReason, setDelReason] = useState("booked");
   const [delComment, setDelComment] = useState("");
 
   useEffect(() => {
@@ -97,10 +108,12 @@ export default function LoadDetailPage() {
       const raw = form[k].trim();
       fields[k] = raw === "" ? null : t === "number" && !isNaN(Number(raw)) ? Number(raw) : raw;
     }
+    const wasPosted = data.load.status === "POSTED_SUCCESSFULLY";
     const d = await run("save", () => api.patch<LoadDetail>(`/loads/${id}/fields`, { fields }));
     if (d) {
       const s = d.load.status;
-      if (s === "POSTED_SUCCESSFULLY") setResult({ tone: "success", text: "Changes saved. The load passed validation and was posted to Truckstop automatically." });
+      if (wasPosted) setResult({ tone: "success", text: `Updated on Truckstop: the live posting (${d.load.truckstop_load_id}) now shows the new ${dirtyKeys.length === 1 ? "value" : "values"}.` });
+      else if (s === "POSTED_SUCCESSFULLY") setResult({ tone: "success", text: "Changes saved. The load passed validation and was posted to Truckstop automatically." });
       else if (s === "NEEDS_HUMAN_REVIEW") setResult({ tone: "warning", text: `Changes saved, but ${d.issues.length} issue(s) remain. The load stays in the exception queue until they are resolved.` });
       else if (s === "POSTING_FAILED" || s === "RETRY_PENDING") setResult({ tone: "error", text: `Changes saved and validated, but posting did not succeed (${titleCase(s)}). See the posting attempts below.` });
       else setResult({ tone: "success", text: `Changes saved. Current status: ${titleCase(s)}.` });
@@ -234,7 +247,9 @@ export default function LoadDetailPage() {
             {!schema.data ? <Skeleton className="h-40" /> : (
               <div className="space-y-6">
                 {!editable && <p className="text-xs text-slate-500">{canWrite ? "Fields cannot be edited in the current status." : "You have read-only access."}</p>}
-                {editable && <p className="text-xs text-slate-500">Saving revalidates the load and posts it to Truckstop automatically when everything is valid. Fields marked * are required for Truckstop.</p>}
+                {editable && (l.status === "POSTED_SUCCESSFULLY"
+                  ? <p className="text-xs text-slate-700"><strong>This load is live on Truckstop.</strong> Saving sends your changes to Truckstop as an update of the same posting. If Truckstop rejects the change, nothing is saved.</p>
+                  : <p className="text-xs text-slate-500">Saving revalidates the load and posts it to Truckstop automatically when everything is valid. Fields marked * are required for Truckstop.</p>)}
                 {GROUPS.map((g) => (
                   <fieldset key={g}>
                     <legend className="mb-3 border-b border-slate-100 pb-1 text-sm font-semibold text-slate-900">{g}</legend>
@@ -331,7 +346,9 @@ export default function LoadDetailPage() {
         footer={<>
           <Button variant="secondary" onClick={() => setConfirm(null)}>Cancel</Button>
           <Button variant="danger" loading={busy === "delete"} onClick={async () => {
-            await run("delete", () => api.post<LoadDetail>(`/loads/${id}/truckstop/delete`, { reason: delReason, comment: delComment }), "Deleted from Truckstop");
+            const r = DELETE_REASONS.find((x) => x.key === delReason) ?? DELETE_REASONS[0];
+            const comment = [r.comment, delComment.trim()].filter(Boolean).join(": ");
+            await run("delete", () => api.post<LoadDetail>(`/loads/${id}/truckstop/delete`, { reason: r.code, comment }), `Deleted from Truckstop (${r.label})`);
             setConfirm(null);
           }}>Delete from Truckstop</Button>
         </>}>
@@ -339,7 +356,7 @@ export default function LoadDetailPage() {
         <div className="space-y-3">
           <Field label="Reason" htmlFor="dr">
             <Select id="dr" value={delReason} onChange={(e) => setDelReason(e.target.value)}>
-              {["Load covered", "Load cancelled", "Posted in error", "Other"].map((r) => <option key={r}>{r}</option>)}
+              {DELETE_REASONS.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
             </Select>
           </Field>
           <Field label="Comment" htmlFor="dc"><Textarea id="dc" rows={3} value={delComment} onChange={(e) => setDelComment(e.target.value)} /></Field>

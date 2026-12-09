@@ -64,8 +64,21 @@ function Credentials({ status, reload }: { status: TruckstopStatus; reload: () =
   );
 }
 
-function Health({ status }: { status: TruckstopStatus }) {
+function Health({ status, reload }: { status: TruckstopStatus; reload: () => void }) {
+  const { isAdmin } = useAuth();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
   const row = (l: string, v: React.ReactNode) => <div className="flex items-center justify-between gap-2 text-sm"><span className="text-slate-600">{l}</span><span>{v}</span></div>;
+  const tok = status.token;
+  const exp = tok?.access_token_expires_at ? new Date(tok.access_token_expires_at) : null;
+  const mins = exp ? Math.round((exp.getTime() - Date.now()) / 60000) : null;
+  async function renew() {
+    setBusy(true);
+    try {
+      const r = await api.post<{ ok: boolean; message: string }>("/truckstop/token/renew");
+      toast.push(r.ok ? "success" : "error", r.message); reload();
+    } catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(false); }
+  }
   return (
     <Card title="Status & health">
       <div className="space-y-2.5">
@@ -76,6 +89,14 @@ function Health({ status }: { status: TruckstopStatus }) {
         {row("Username", status.username ?? "—")}
         {row("Last success", fmtDateTime(status.last_success_at))}
         {row("Last failure", fmtDateTime(status.last_failure_at))}
+      </div>
+      <div className="mt-4 space-y-2.5 border-t border-slate-100 pt-3">
+        <p className="text-sm font-semibold text-slate-900">Access token</p>
+        {row("Access token", tok?.has_access_token ? "Held (encrypted)" : "None yet")}
+        {row("Expires", exp ? <>{fmtDateTime(tok!.access_token_expires_at)} <span className={mins !== null && mins < 0 ? "text-amber-700" : "text-slate-500"}>({mins !== null && mins < 0 ? "expired; renewed on next call" : `in ${mins} min`})</span></> : "—")}
+        {row("Refresh token", tok?.has_refresh_token ? "Held (encrypted)" : "None")}
+        <p className="text-xs text-slate-500">Tokens are renewed automatically about 90 seconds before they expire, and again if Truckstop answers 401. The refresh token is used first; the saved username and password are the fallback.</p>
+        <Button size="sm" variant="secondary" disabled={!isAdmin || !status.configured} loading={busy} onClick={renew}>Renew token now</Button>
       </div>
     </Card>
   );
@@ -172,7 +193,7 @@ export default function TruckstopPage() {
         <div className="space-y-4">
           <div className="grid gap-4 lg:grid-cols-2">
             <Credentials status={data} reload={reload} />
-            <Health status={data} />
+            <Health status={data} reload={reload} />
           </div>
           <Errors />
           <Mapping />

@@ -129,7 +129,7 @@ def allowed_actions(db, ctx: Ctx, l: Load) -> list[str]:
     if l.status in (S.DUPLICATE_DETECTED, S.NEEDS_HUMAN_REVIEW) and (l.duplicate_of_id or not l.duplicate_confirmed):
         a.append("confirm_not_duplicate")
     if l.status == S.POSTED_SUCCESSFULLY:
-        a += ["delete_from_truckstop", "refresh", "boost"]
+        a += ["edit", "update_on_truckstop", "delete_from_truckstop", "refresh", "boost"]
     return a
 
 
@@ -190,7 +190,14 @@ def patch_fields(load_id: str, body: FieldsIn, ctx: Ctx = Depends(member_ctx), d
     l = load_by_id(db, ctx.org_id, load_id, for_update=True)
     if l is None:
         raise HTTPException(404, "Load not found")
-    if l.status in (S.POSTED_SUCCESSFULLY, S.POSTING_IN_PROGRESS):
+    if l.status == S.POSTED_SUCCESSFULLY:  # live on Truckstop: the change is sent there (PUT) and saved only if accepted
+        db.commit()
+        try:
+            _ts_call(lambda: orch.update_posted(ctx.org_id, l.id, body.fields, ctx.user.email))
+        except orch.UpdateRejected as e:
+            raise HTTPException(422, str(e))
+        return _commit_and_refresh(db, ctx, load_id)
+    if l.status == S.POSTING_IN_PROGRESS:
         raise HTTPException(409, f"Load is {l.status}; it cannot be edited")
     try:
         orch.apply_user_edits(db, l, body.fields, ctx.user.email)
@@ -247,7 +254,7 @@ def ignore(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depends(g
 
 
 class DeleteIn(BaseModel):
-    reason: str = "1"
+    reason: str = "0"  # Truckstop reason code (orchestrator.DELETE_REASONS); 2 = Cancelled
     comment: str = ""
 
 
@@ -256,6 +263,10 @@ def _ts_call(fn):
         return fn()
     except LookupError as e:
         raise HTTPException(409, str(e))
+    except ValueError as e:
+        if isinstance(e, orch.UpdateRejected):
+            raise
+        raise HTTPException(422, str(e))
     except TruckstopError as e:
         raise HTTPException(502, f"Truckstop: {e}")
 

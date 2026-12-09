@@ -609,7 +609,87 @@ def validate_and_route_locked(db, org_id, load_id, actor):
 
 
 # =============================================================== Truckstop operations on posted loads
+# Truckstop "Load State Reason Codes" (developer.truckstop.com/reference/load-states-and-reason-codes)
+DELETE_REASONS = {"0": "Not specified", "1": "Expired", "2": "Cancelled", "3": "Shipper change", "4": "Delivered",
+                  "5": "Dropped", "6": "Revoked", "7": "Duplicate"}
+
+
+class UpdateRejected(ValueError):
+    def __init__(self, message: str, issues: list[dict] | None = None):
+        super().__init__(message)
+        self.issues = issues or []
+
+
+def _with_stop_ids(payload: dict, current: dict | None) -> dict:
+    """PUT replaces the whole load ("values not supplied will be overwritten as null"). Send back the ids Truckstop gave
+    the existing stops (matched by position) so the stops are updated, not replaced."""
+    body = dict(payload)
+    old = (current or {}).get("loadStops") or []
+    if old and body.get("loadStops"):
+        old = sorted(old, key=lambda s: s.get("sequence") or 0)
+        stops = []
+        for i, st in enumerate(body["loadStops"]):
+            st = dict(st)
+            if i < len(old) and old[i].get("id") and old[i].get("type") == st.get("type"):
+                st["id"] = old[i]["id"]
+            stops.append(st)
+        body["loadStops"] = stops
+    return body
+
+
+def update_posted(org_id, load_id, fields: dict, actor: str) -> None:
+    """Edit a load that is live on Truckstop and send the change (PUT, full load). The edit is saved only when Truckstop
+    accepts it; an invalid edit or a rejected update leaves both our copy and the posting unchanged."""
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id, for_update=True)
+        if load is None:
+            raise LookupError("load not found")
+        posted = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.org_id == org_id, TruckstopPostedLoad.load_id == load.id,
+                                                             TruckstopPostedLoad.deleted_at.is_(None)))
+        if load.status != S.POSTED_SUCCESSFULLY or posted is None:
+            raise LookupError("load is not posted on Truckstop")
+        apply_user_edits(db, load, fields, actor)
+        db.flush()
+        integ = ts_service.get_integration(db, org_id)
+        outcome = validate_load(db, load, get_rules(db, org_id), integ.mapping_config if integ else None,
+                                post_as_user_id=integ.post_as_user_id if integ else None)
+        if not outcome.is_valid or outcome.payload is None:
+            db.rollback()
+            raise UpdateRejected("The change was not sent: " + issues_summary(outcome.issues), outcome.issues)
+        payload, guid, internal = outcome.payload, posted.truckstop_load_id, load.internal_load_id
+        client = ts_service.get_client(db, org_id)
+        try:
+            current = client.get_load(guid).body
+        except TruckstopError:
+            current = None
+        body = _with_stop_ids(payload, current if isinstance(current, dict) else None)
+        res = client.update_load(guid, body)  # a TruckstopError propagates; the session rolls back our edit
+        posted.payload, posted.response = body, res.body if isinstance(res.body, dict) else posted.response
+        if isinstance(res.body, dict):
+            posted.state = (res.body.get("loadState") or {}).get("loadStateDescription") or posted.state
+        _save_validation(db, load, True, outcome.issues, payload)
+        log_activity(db, org_id, "truckstop_updated", "load", str(load.id),
+                     f"{internal} updated on Truckstop ({', '.join(sorted(fields))})", actor=actor,
+                     meta={"truckstop_load_id": guid, "fields": sorted(fields)})
+
+
+_LEGACY_REASONS = {"load covered": "0", "booked": "0", "load booked": "0", "load cancelled": "2", "cancelled": "2",
+                   "posted in error": "7", "duplicate": "7", "other": "0"}
+
+
+def delete_reason_code(reason) -> str:
+    """Truckstop wants a numeric reason code (as a string). Older clients sent words ('Load covered')."""
+    r = str(reason if reason is not None else "0").strip()
+    if r in DELETE_REASONS:
+        return r
+    code = _LEGACY_REASONS.get(r.lower())
+    if code is None:
+        raise ValueError(f"unknown delete reason '{r}'")
+    return code
+
+
 def delete_posted(org_id, load_id, reason: str, comment: str, actor: str) -> None:
+    reason = delete_reason_code(reason)
     with session_scope() as db:
         posted = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.org_id == org_id,
                                                              TruckstopPostedLoad.load_id == load_id,
@@ -623,9 +703,11 @@ def delete_posted(org_id, load_id, reason: str, comment: str, actor: str) -> Non
         posted = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == load_id))
         posted.deleted_at = utcnow()
         load = load_by_id(db, org_id, load_id, for_update=True)
-        transition(db, load, S.IGNORED, actor=actor, reason="deleted from Truckstop")
-        log_activity(db, org_id, "truckstop_deleted", "load", str(load_id), f"{load.internal_load_id} deleted from Truckstop",
-                     actor=actor, meta={"reason": reason})
+        why = f"{DELETE_REASONS[reason]}" + (f": {comment}" if comment else "")
+        transition(db, load, S.IGNORED, actor=actor, reason=f"deleted from Truckstop ({why})"[:200])
+        log_activity(db, org_id, "truckstop_deleted", "load", str(load_id),
+                     f"{load.internal_load_id} deleted from Truckstop - {why}"[:500], actor=actor,
+                     meta={"reason": reason, "reason_label": DELETE_REASONS[reason], "comment": comment})
 
 
 def posted_guid(db, org_id, load_id) -> str:

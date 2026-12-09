@@ -58,7 +58,7 @@ export interface PostingAttempt {
   id: string; attempt_no: number; status: string; http_status: number | null; error_message: string | null;
   started_at: string; finished_at: string | null; retry_at: string | null;
 }
-export type LoadAction = "edit" | "revalidate" | "retry_post" | "confirm_not_duplicate" | "ignore" | "delete_from_truckstop" | "refresh" | "boost";
+export type LoadAction = "edit" | "revalidate" | "retry_post" | "confirm_not_duplicate" | "ignore" | "delete_from_truckstop" | "update_on_truckstop" | "refresh" | "boost";
 export interface LoadDetail {
   load: LoadListItem;
   fields: Record<string, string | number | null>;
@@ -91,6 +91,7 @@ export interface TruckstopStatus {
   health: "healthy" | "degraded" | "down" | "unconfigured";
   last_success_at: string | null; last_failure_at: string | null; post_as_user_id: string | null;
   client_id_masked: string | null; username: string | null;
+  token?: { has_access_token: boolean; access_token_expires_at: string | null; has_refresh_token: boolean };
 }
 export interface TruckstopError {
   id: string; created_at: string; operation: string; http_status: number | null; error_message: string; load_id: string | null;
