@@ -121,7 +121,8 @@ export default function LoadDetailPage() {
     const invalid = iss.some((i) => i.kind === "invalid" || i.kind === "unmapped");
     const conflict = !!meta?.conflict || iss.some((i) => i.kind === "conflict");
     const lowConf = iss.some((i) => i.kind === "low_confidence");
-    const ring = invalid || missing ? "border-red-500 bg-red-50/40" : conflict ? "border-amber-500 bg-amber-50/50" : lowConf ? "border-amber-400" : "";
+    const aiFlag = iss.some((i) => i.kind === "ai_review" && i.severity === "error");
+    const ring = invalid || missing || aiFlag ? "border-red-500 bg-red-50/40" : conflict ? "border-amber-500 bg-amber-50/50" : lowConf ? "border-amber-400" : "";
     const common = {
       id: `f_${f.key}`, value: form[f.key] ?? "", disabled: !editable,
       onChange: (e: React.ChangeEvent<HTMLInputElement & HTMLTextAreaElement>) => setForm({ ...form, [f.key]: e.target.value }),
@@ -143,11 +144,20 @@ export default function LoadDetailPage() {
           {missing && <Badge tone="red">Missing</Badge>}
           {invalid && <Badge tone="red">Invalid</Badge>}
           {conflict && <Badge tone="amber">Conflict</Badge>}
+          {aiFlag && <Badge tone="red">AI reviewer</Badge>}
         </div>
         {f.type === "textarea" ? <Textarea rows={3} {...(common as object)} /> : (
           <Input type={f.type === "number" ? "number" : f.type === "date" ? "date" : f.type === "time" ? "time" : "text"} step={f.type === "number" ? "any" : undefined} {...common} />
         )}
-        {iss.map((i, n) => <p key={n} className={cx("mt-1 text-xs", i.severity === "error" ? "text-red-700" : "text-amber-800")}>{i.message}</p>)}
+        {iss.map((i, n) => (
+          <p key={n} className={cx("mt-1 text-xs", i.severity === "error" ? "text-red-700" : "text-amber-800")}>
+            {i.message}
+            {i.kind === "ai_review" && i.suggested_value !== null && i.suggested_value !== undefined && i.suggested_value !== "" && editable && (
+              <button type="button" className="ml-2 rounded border border-brand-300 px-1.5 py-0.5 text-brand-700 hover:bg-brand-50"
+                onClick={() => setForm({ ...form, [f.key]: String(i.suggested_value) })}>Apply suggestion</button>
+            )}
+          </p>
+        ))}
         {conflict && meta && meta.candidates.length > 0 && (
           <div className="mt-1.5 rounded-md border border-amber-300 bg-amber-50 p-2">
             <p className="mb-1 text-xs font-medium text-amber-900">Conflicting values found{editable ? " — click one to apply" : ""}:</p>
@@ -194,6 +204,9 @@ export default function LoadDetailPage() {
       {l.status === "NEEDS_HUMAN_REVIEW" && (
         <ErrorBanner tone="warning">
           <strong>Why this load needs review:</strong> automatic posting was held because of the issues below. Correct the flagged fields — once valid, the load is posted automatically. No approval is needed.
+          {data.issues.some((i) => i.kind === "ai_review" && i.severity === "error") && (
+            <> The <strong>AI reviewer</strong> found a problem: fix the value (or use its suggestion), or if the data is actually correct, press <strong>Revalidate</strong> to approve and post it.</>
+          )}
         </ErrorBanner>
       )}
 

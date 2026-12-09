@@ -253,3 +253,77 @@ def test_tenant_isolation(org, mock_ts):
     with session_scope() as db:
         assert load_by_id(db, oid, lid) is None
         assert load_by_id(db, org["org_id"], lid) is not None
+
+
+# ---- found in a real mailbox review (2026-12-07)
+def test_weight_in_a_kg_column_header_is_converted_to_lbs(org, mock_ts):
+    body = body_for_complete().replace("40,000 lbs", "") + "\nOUR JOB# | CNTR# | WEIGHT(KG) | TYPE\nSZ1 | UACU1 | 19531 | 1X40HQ"
+    f = complete_fields(body)
+    f["weight"] = [cand(19531, "19531")]                       # the model returned a bare number, unit only in the header
+    mid = add_message(org, body)
+    (lid,) = run_pipeline(org, mid, FakeLLM(extraction={"loads": [{"fields": f}]}))
+    assert status_of(lid) == S.POSTED_SUCCESSFULLY
+    assert next(iter(mock_ts.loads.values()))["Dimensional"]["weight"] == round(19531 * 2.20462, 2)
+
+
+def test_bare_weight_without_any_unit_stays_pounds():
+    from app.services.ai import weight_with_unit
+    assert weight_with_unit(40000, "Weight 40000, dry van") == 40000
+    assert weight_with_unit("42,000 lbs", "WEIGHT(KG) 42,000 lbs") == "42,000 lbs"     # an explicit unit is never changed
+    assert weight_with_unit(18000, "18000 kg total, 2 pallets") == "18000 kg"
+    assert weight_with_unit(18000, "18000 kg (39,683 lbs)") == 18000                    # both units present: left as given
+
+
+def test_two_listed_contacts_do_not_block_posting(org, mock_ts):
+    body = body_for_complete() + " Contact: Luis 949-835-0242 / Flavio 949-835-0246"
+    f = complete_fields(body)
+    f["delivery_contact_name"] = [cand("Luis", "Luis"), cand("Flavio", "Flavio")]
+    f["delivery_contact_phone"] = [cand("949-835-0242", "949-835-0242"), cand("949-835-0246", "949-835-0246")]
+    mid = add_message(org, body)
+    (lid,) = run_pipeline(org, mid, FakeLLM(extraction={"loads": [{"fields": f}]}))
+    assert status_of(lid) == S.POSTED_SUCCESSFULLY
+    assert not any(i["code"] == "conflict" for i in issues_of(lid))
+
+
+def test_status_update_for_an_unknown_load_does_not_create_an_empty_review_load(org, mock_ts):
+    body = "Our driver has successfully checked in at delivery. Check-in time: 0752. Re: rate sheet #27427, 53ft flatbed"
+    mid = add_message(org, body, subject="Re: RATE CONFIRMATION FOR LOAD #27427")
+    llm = FakeLLM(classification={"category": "LOAD_UPDATE", "is_freight_related": True, "confidence": 0.97,
+                                  "refers_to_customer_reference": "27427"},
+                  extraction={"loads": [{"fields": {"equipment_type": [cand("53ft flatbed")],
+                                                    "customer_load_reference": [cand("27427")]}}]})
+    assert run_pipeline(org, mid, llm) == []
+    with session_scope() as db:
+        from app.models import GmailMessage, Notification
+        assert db.get(GmailMessage, mid).status == "PROCESSED"
+        assert db.scalar(select(func.count()).select_from(Load)) == 0
+        assert any("update" in n.title.lower() for n in db.scalars(select(Notification)))
+
+
+def test_update_email_never_creates_or_posts_a_load_even_with_a_full_route(org, mock_ts):
+    # e.g. a carrier's "Re: Load Inquiry - Jacksonville, FL to Tuscumbia, AL" repeating our own load: posting it would
+    # re-post our load. An update is shown to a person instead.
+    body = body_for_complete()
+    mid = add_message(org, body, subject="Updated: Load REF123")
+    llm = FakeLLM(classification={"category": "LOAD_UPDATE", "is_freight_related": True, "confidence": 0.9},
+                  extraction={"loads": [{"fields": complete_fields(body)}]})
+    assert run_pipeline(org, mid, llm) == [] and mock_ts.create_calls == 0
+    assert not [c for c in llm.calls if c not in llm.classify_prompts]  # not even sent for extraction
+
+
+def test_single_digit_count_evidence_is_accepted_only_as_a_standalone_number():
+    from app.services.ai import evidence_in_source
+    src = "New Haven CT To Palmer MA 12/7/26 79 $600\n4 48,000 Flat bed"
+    assert evidence_in_source("4", src)
+    assert not evidence_in_source("5", "Rate $1475, 48,000 lbs, 2025")   # only inside larger numbers -> rejected
+    assert not evidence_in_source("x", src)                               # single letters still rejected
+
+
+def test_several_trucks_are_shown_in_the_truckstop_note(org, mock_ts):
+    body = body_for_complete() + " Loads: 4"
+    f = complete_fields(body)
+    f["truck_quantity"] = [cand(4, "4")]
+    mid = add_message(org, body)
+    (lid,) = run_pipeline(org, mid, FakeLLM(extraction={"loads": [{"fields": f}]}))
+    assert status_of(lid) == S.POSTED_SUCCESSFULLY
+    assert "Trucks needed: 4" in next(iter(mock_ts.loads.values()))["note"]

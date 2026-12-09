@@ -29,6 +29,19 @@ def test_dates_and_times():
     assert n.norm_time("FCFS") is None and n.norm_time("25:00") is None
 
 
+@pytest.mark.parametrize("raw,exp", [
+    ("today", "2026-12-07"), ("Today!", "2026-12-07"), ("tonight", "2026-12-07"), ("Ready", "2026-12-07"),
+    ("Ready now", "2026-12-07"), ("ASAP", "2026-12-07"), ("tomorrow", "2026-12-08"), ("PU tomorrow", "2026-12-08"),
+    ("week of the 14th", "2026-12-14"),   # no month written: the email's month, not January
+    ("the 3rd", "2027-01-03"),            # already past this month: next month
+    ("Monday", "2026-12-07"), ("Wed", "2026-12-09"), ("pickup Friday", "2026-12-11"),  # 2026-12-07 is a Monday
+    ("12/9", "2026-12-09"), ("Dec 9", "2026-12-09"), ("1/4", "2027-01-04"),
+    ("Monster truck", None),
+])
+def test_relative_dates_are_read_from_the_email_date(raw, exp):
+    assert n.norm_date(raw, date(2026, 12, 7)) == exp
+
+
 def test_state_zip_phone_country():
     assert n.norm_state("Texas") == "TX" and n.norm_state("tx") == "TX" and n.norm_state("Ontario") == "ON"
     assert n.norm_state("Narnia") is None
@@ -106,6 +119,25 @@ def test_unmapped_equipment_and_commodity_not_guessed():
     assert issues[0]["code"] == "commodity_missing"
     p, issues = build_payload({**FLAT, "commodity": None}, internal_load_id="LD-1", mapping_cfg={"default_commodity_id": 75})
     assert not issues and p["commodityId"] == 75
+
+
+def test_commodity_words_inside_longer_descriptions():
+    from app.services.truckstop.mapping import map_commodity, merged_mapping
+    m = merged_mapping(None)
+    assert map_commodity("Paper rolls", m) == 35 and map_commodity("paper products", m) == 35
+    assert map_commodity("Steel coils, 6 pcs", m) == 59  # longest synonym wins over "steel"
+    assert map_commodity("palletized auto parts", m) == 11
+    assert map_commodity("Canned goods", m) == 25 and map_commodity("Apparel", m) == 8
+    assert map_commodity("newspaper-ish", m) is None  # whole words only: no match inside another word
+    assert map_commodity("ceramics", m) is None
+
+
+def test_unknown_commodity_uses_default_with_warning_and_note():
+    p, issues = build_payload({**FLAT, "commodity": "ceramics"}, internal_load_id="LD-1", mapping_cfg={"default_commodity_id": 75})
+    assert p["commodityId"] == 75 and "Commodity: ceramics" in p["note"]
+    assert [(i["code"], i["severity"]) for i in issues] == [("commodity_defaulted", "warning")]
+    _, issues = build_payload({**FLAT, "commodity": "ceramics"}, internal_load_id="LD-1", mapping_cfg=None)
+    assert issues[0]["code"] == "commodity_unmapped" and issues[0]["severity"] == "error"  # no default -> review
 
 
 def test_schema_rejects_bad_payload():
@@ -410,3 +442,14 @@ def test_secrets_encrypted_roundtrip():
     from app.security import decrypt, encrypt
     t = encrypt("super-secret")
     assert "super-secret" not in t and decrypt(t) == "super-secret"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("53ft flatbed", 12), ("48' Flatbed", 12), ("Flatbed w/ tarps", 12), ("53 dry van", 43), ("53 ft dry van", 43),
+    ("Reefer 53ft", 31), ("dry van 53", 43), ("Dry Van/Reefer", 53), ("53ft van with liftgate", 51),
+    ("1X40HQ", 8), ("40HC", 8), ("20GP", 8), ("45' HQ", 8), ("40ft container", 8),
+    ("Van", 43), ("step deck", 37), ("RGN", 32), ("spaceship", None), ("53", None),
+])
+def test_equipment_wording_from_real_emails(text, expected):
+    from app.services.truckstop.mapping import map_equipment, merged_mapping
+    assert map_equipment(text, merged_mapping({})) == expected

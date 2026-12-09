@@ -116,7 +116,27 @@ def map_equipment(text: str | None, mapping: dict) -> int | None:
     for i, code, desc in ((i, c, d) for i, c, d in ((i, *EQUIPMENT_BY_ID[i]) for i in EQUIPMENT_BY_ID)):
         if t == code.lower() or t == _clean(desc):
             return i
+    # ocean-container codes from drayage emails: "1X40HQ", "40HC", "20GP", "45' HQ"
+    if _CONTAINER_CODE.search(t):
+        return syn.get("container", 8)
+    # real wording: "53ft flatbed", "Reefer 53'", "dry van/reefer", "Flatbed w/ tarps": drop the trailer length, the
+    # count and accessories, then try again, then a whole-word synonym (longest first, so "van or reefer" beats "van")
+    s = re.sub(r"\bw/.*$", "", t)
+    s = re.sub(r"(?<![a-z0-9])\d+\s*x\s*", "", s)
+    s = re.sub(r"(?<![a-z0-9])\d{2}\s*(?:ft|foot|feet|')?(?![a-z0-9])", " ", s)
+    s = re.sub(r"\s+", " ", s.replace("/", " or ")).strip(" -'")
+    if s in syn:
+        return syn[s]
+    for i, code, desc in ((i, *EQUIPMENT_BY_ID[i]) for i in EQUIPMENT_BY_ID):
+        if s and (s == code.lower() or s == _clean(desc)):
+            return i
+    for k in sorted(syn, key=len, reverse=True):
+        if len(k) > 2 and re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", s):
+            return syn[k]
     return None
+
+
+_CONTAINER_CODE = re.compile(r"(?<![a-z0-9])(?:\d+\s*x\s*)?(?:20|40|45)\s*'?\s*(?:ft\s*)?(?:hq|hc|gp|dv|st|rf|ot|fr)(?![a-z0-9])")
 
 
 def map_commodity(text: str | None, mapping: dict) -> int | None:
@@ -129,6 +149,11 @@ def map_commodity(text: str | None, mapping: dict) -> int | None:
     for i, name in COMMODITY_BY_ID.items():
         if t == _clean(name):
             return i
+    # whole-word synonym inside a longer description ("paper products", "Paper rolls", "palletized auto parts");
+    # the longest synonym wins so "steel coils" beats "steel"
+    for k in sorted(syn, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", t) and len(k) > 2:
+            return syn[k]
     return None
 
 
@@ -168,6 +193,14 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
         issue("equipment_unmapped", "equipment_type",
               f"Equipment '{flat.get('equipment_type')}' is not mapped to a supported Truckstop equipment type ID.")
     com_id = map_commodity(flat.get("commodity"), m)
+    warnings: list[dict] = []
+    if com_id is None and flat.get("commodity") and m.get("default_commodity_id"):
+        # a named commodity with no Truckstop equivalent ("canned goods", "dairy") is posted under the configured default
+        # commodity instead of stopping the load; the original text still goes out in the load notes
+        com_id = m["default_commodity_id"]
+        warnings.append({"code": "commodity_defaulted", "kind": "unmapped", "severity": "warning", "field": "commodity",
+                         "message": f"Commodity '{flat.get('commodity')}' has no exact Truckstop match; posted as "
+                                    f"'{COMMODITY_BY_ID.get(com_id, com_id)}' (the default commodity)."})
     if com_id is None:
         if flat.get("commodity"):
             issue("commodity_unmapped", "commodity",
@@ -228,7 +261,10 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
             dim[dst] = int(flat[src]) if dst in DIMENSION_INTEGER_FIELDS else float(flat[src])  # Truckstop rejects 22.0 for counts
     if dim:
         payload["Dimensional"] = dim
-    notes = "\n".join(x for x in (flat.get("load_notes"), flat.get("special_instructions")) if x)
+    trucks = flat.get("truck_quantity")  # the documented request has no quantity field: carriers see it in the note
+    notes = "\n".join(x for x in (f"Trucks needed: {trucks}" if trucks and trucks > 1 else None,
+                                   f"Commodity: {flat['commodity']}" if warnings else None, flat.get("load_notes"),
+                                   flat.get("special_instructions")) if x)
     if notes:
         payload["note"] = notes[:1000]
     if flat.get("customer_load_reference"):
@@ -237,7 +273,7 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
             payload["LoadLabel"] = str(flat["customer_load_reference"])[:50]
     if flat.get("rate_notes"):
         payload["tenderNotes"] = str(flat["rate_notes"])[:1000]
-    return payload, []
+    return payload, warnings
 
 
 def validate_payload(payload: dict) -> list[dict]:

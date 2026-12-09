@@ -59,6 +59,7 @@ export default function RulesPage() {
           <div className="space-y-4">
             <Toggle disabled={dis} checked={r.gmail_monitoring_enabled} onChange={(v) => set({ gmail_monitoring_enabled: v })} label="Gmail monitoring" description="Poll the connected inbox for new load emails." />
             <Toggle disabled={dis} checked={r.auto_extraction_enabled} onChange={(v) => set({ auto_extraction_enabled: v })} label="Automatic extraction" description="Extract load details with the active AI provider as soon as an email arrives." />
+            <Toggle disabled={dis} checked={r.ai_review_enabled ?? true} onChange={(v) => set({ ai_review_enabled: v })} label="AI review agent (second check)" description="Before a load is posted automatically, a second AI agent (the backup model when one is set) re-checks every value against the original email. Anything it finds wrong goes to Needs Human Review with its explanation; it never changes data itself." />
           </div>
         </Card>
 

@@ -25,6 +25,17 @@ def _schema(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _approving_reviewer():
+    """The AI review agent never calls a real model in tests: by default it approves. Reviewer tests replace it."""
+    from app.services import orchestrator as orch
+    from .helpers import FakeLLM
+    real = orch.review_llm
+    orch.review_llm = lambda db, org_id: (FakeLLM(), None)
+    yield
+    orch.review_llm = real
+
+
+@pytest.fixture(autouse=True)
 def _clean():
     with engine().begin() as c:
         c.execute(text("TRUNCATE organizations, users CASCADE"))

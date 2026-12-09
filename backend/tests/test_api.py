@@ -35,6 +35,37 @@ def test_auth_flow_and_rbac():
     assert client.get("/api/auth/me", headers=vh).status_code == 401  # session revoked
 
 
+def _login(email="a@acme.example.com"):
+    r = client.post("/api/auth/login", json={"email": email, "password": "correct-horse-battery"})
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def test_sign_in_lasts_until_sign_out_and_renews_itself():
+    from app.config import get_settings
+    from app.security import decode_token
+    h, _ = register()
+    d = decode_token(h["Authorization"].split()[1])
+    assert d["exp"] - d["iat"] >= 90 * 24 * 3600  # not a 12-hour sign-in any more
+    r = client.post("/api/auth/refresh", headers=h)
+    assert r.status_code == 200
+    h2 = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    assert decode_token(h2["Authorization"].split()[1])["sid"] == d["sid"]  # same session, new expiry
+    assert client.get("/api/auth/me", headers=h2).status_code == 200
+    client.post("/api/auth/logout", headers=h2)
+    assert client.post("/api/auth/refresh", headers=h).status_code == 401  # a signed-out session cannot be renewed
+
+
+def test_signing_out_in_one_browser_keeps_the_others_signed_in():
+    register()
+    laptop, phone = _login(), _login()
+    assert client.post("/api/auth/logout", headers=laptop).json() == {"ok": True}
+    assert client.get("/api/auth/me", headers=laptop).status_code == 401
+    assert client.get("/api/auth/me", headers=phone).status_code == 200
+    third = _login()
+    client.post("/api/auth/logout", headers=third, json={"everywhere": True})
+    assert client.get("/api/auth/me", headers=phone).status_code == 401
+
+
 def test_register_rejects_weak_password():
     r = client.post("/api/auth/register", json={"email": "x@y.example.com", "password": "short", "organization_name": "X"})
     assert r.status_code == 422

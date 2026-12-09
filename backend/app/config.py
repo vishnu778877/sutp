@@ -1,6 +1,6 @@
 from functools import lru_cache
 from zoneinfo import ZoneInfo
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     # 32-byte urlsafe base64 Fernet key. Required in production.
     master_key: str = ""
     jwt_secret: str = "dev-only-change-me"
-    jwt_ttl_minutes: int = 60 * 12
+    # sign-in lasts until the user signs out: the browser renews its token while the app is used (POST /auth/refresh), so
+    # only a session unused for this long (180 days) ends by itself
+    jwt_ttl_minutes: int = 60 * 24 * 180
     allow_signup: bool = True
     # Password sign-up has no email verification, so someone could register another person's address first and later capture
     # that person's "Continue with Google" login. Set false to keep only the first (bootstrap) account and admin-created users
@@ -52,7 +54,12 @@ class Settings(BaseSettings):
     truckstop_username: str = ""
     truckstop_password: str = ""
     truckstop_post_as_user_id: str = ""
-    truckstop_default_commodity_id: int | None = None  # used when an email names no commodity
+    truckstop_default_commodity_id: int | None = None  # used when an email names no commodity / one with no Truckstop match
+
+    @field_validator("truckstop_default_commodity_id", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, v):
+        return None if isinstance(v, str) and not v.strip() else v  # "TRUCKSTOP_DEFAULT_COMMODITY_ID=" must not crash startup
     truckstop_load_action_id: str = ""  # from Truckstop's credentials email; blank keeps the built-in default
     truckstop_load_action_option: str = ""
 

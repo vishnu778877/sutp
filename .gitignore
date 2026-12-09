@@ -5,3 +5,9 @@ node_modules/
 .next/
 backend/data/
 *.tsbuildinfo
+.runtime/
+logs/
+
+.env.*
+!.env.example
+

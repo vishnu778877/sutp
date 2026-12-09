@@ -6,8 +6,8 @@ post the same load twice:
   2. call Truckstop (no transaction open)
   3. lock again, record the outcome (commit)
 """
-from pathlib import Path
 import logging
+import re
 import uuid
 from datetime import date, timedelta
 from sqlalchemy import func, select
@@ -23,7 +23,8 @@ from . import ai, documents
 from .activity import log_activity, notify
 from .duplicates import check_duplicate
 from .jobs import enqueue
-from .llm.factory import NoLLMConfigured, active_llm
+from .llm.factory import NoLLMConfigured, active_llm, classifier_llm, reviewer_llm as review_llm
+from . import reviewer, screening
 from .llm.providers import LLMError
 from .load_repo import (apply_flat, compute_fingerprint, field_meta, load_by_id, new_load, set_field_source, to_flat)
 from .normalization import resolve_candidates
@@ -62,26 +63,19 @@ def process_message(db: Session, message_id) -> dict:
         raise JobDeferred(600, str(e))
     msg.status = "PROCESSING"
 
-    # attachments -> text
+    # attachments -> text. Images and scanned PDFs have no text layer: documents.extract_text raises NeedsVision with
+    # prepared page images, which the AI model (or its backup) transcribes through read_image.
     docs = [{"id": "email_body", "text": msg.body_text[:documents.MAX_TEXT_CHARS]}]
-    images_read = 0
+    vision = {"images_read": 0}
     for att in msg.attachments:
         if att.extraction_status == "PENDING" and att.storage_key:
             try:
-                data = documents.get_storage().get(att.storage_key)
-                ext = Path(att.filename.lower()).suffix
-                if ext in documents.IMAGE_MIME:
-                    if len(data) < documents.MIN_IMAGE_BYTES or images_read >= documents.MAX_IMAGES_PER_EMAIL:
-                        att.extraction_status, att.extraction_error = "SKIPPED", "image too small (logo/icon) or too many images"
-                        continue
-                    images_read += 1
-                    att.extracted_text = llm.read_image(data, documents.IMAGE_MIME[ext])[:documents.MAX_TEXT_CHARS]
-                    if len(att.extracted_text) < 5:
-                        att.extraction_status, att.extraction_error = "SKIPPED", "no readable text in image"
-                        continue
-                else:
-                    att.extracted_text = documents.extract_text(att.filename, data)
+                att.extracted_text = documents.extract_text(att.filename, documents.get_storage().get(att.storage_key))
                 att.extraction_status = "DONE"
+            except documents.ImageTooSmall as e:
+                att.extraction_status, att.extraction_error = "SKIPPED", str(e)[:500]
+            except documents.NeedsVision as nv:
+                _transcribe_attachment(llm, att, nv, vision)
             except Exception as e:
                 att.extraction_status, att.extraction_error = "FAILED", str(e)[:500]
         if att.extraction_status == "DONE" and att.extracted_text:
@@ -89,17 +83,23 @@ def process_message(db: Session, message_id) -> dict:
     failed_atts = [a.filename for a in msg.attachments if a.extraction_status == "FAILED"]
 
     received = msg.received_at.isoformat()
-    cls, cres = ai.classify_email(llm, subject=msg.subject, sender=msg.sender, received=received, body=msg.body_text,
+    profile = rules.get("company_profile") or {}
+    cls_llm = classifier_llm(llm, llm_cfg, rules.get("classification_model"))
+    cls, cres = ai.classify_email(cls_llm, subject=msg.subject, sender=msg.sender, received=received, body=msg.body_text,
                                   attachment_names=[a.filename for a in msg.attachments],
-                                  attachment_docs=docs[1:])
+                                  attachment_docs=docs[1:], company=screening.company_context(profile))
+    screened = _screen(msg, cls, profile)
     msg.classification = cls.category
     msg.classification_meta = {"confidence": cls.confidence, "reasoning": cls.reasoning, "is_freight": cls.is_freight_related,
                                "refers_to": cls.refers_to_customer_reference, "forward_or_reply": cls.is_forward_or_reply}
-    log_activity(db, org_id, "email_classified", "email", str(msg.id), f"'{msg.subject[:80]}' -> {cls.category}",
-                 meta={"confidence": cls.confidence})
-    _log_ai_fallback(db, msg, llm)
+    if screened:
+        msg.classification_meta["screened"] = screened
+    log_activity(db, org_id, "email_classified", "email", str(msg.id),
+                 f"'{msg.subject[:80]}' -> {cls.category}" + (f" ({screened['why']})" if screened else ""),
+                 meta={"confidence": cls.confidence, **({"screened": screened} if screened else {})})
+    _log_ai_fallback(db, msg, cls_llm)
 
-    if cls.category in ("NON_LOAD_EMAIL", "GENERAL_FREIGHT_COMMUNICATION") or not cls.is_freight_related:
+    if cls.category in ai.NOT_A_LOAD or not cls.is_freight_related:
         msg.status = "IGNORED"
         return {"classification": cls.category, "loads": 0}
     if cls.category in ("LOAD_CANCELLATION", "RATE_CONFIRMATION"):
@@ -107,11 +107,12 @@ def process_message(db: Session, message_id) -> dict:
         msg.status = "PROCESSED"
         return {"classification": cls.category, "loads": 0}
     if cls.category == "LOAD_UPDATE":
+        # an update changes a load that already exists; it never creates (and so can never post) a new one. Updates to
+        # loads we never received (carrier replies, check calls, appointment changes) are recorded and shown, not posted.
         existing = _find_existing_loads(db, msg, cls)
-        if existing:
-            _handle_event_email(db, msg, cls, existing)
-            msg.status = "PROCESSED"
-            return {"classification": cls.category, "loads": 0, "matched": [l.internal_load_id for l in existing]}
+        _handle_event_email(db, msg, cls, existing)
+        msg.status = "PROCESSED"
+        return {"classification": cls.category, "loads": 0, "matched": [l.internal_load_id for l in existing]}
 
     # extraction
     if cls.category == "UNKNOWN_NEEDS_REVIEW":
@@ -132,6 +133,42 @@ def process_message(db: Session, message_id) -> dict:
     return {"classification": cls.category, "loads": len(created)}
 
 
+_TRANSIENT_LLM = re.compile(r"HTTP (408|409|429|5\d\d)\b|request failed")
+
+
+def is_transient_llm_error(e: Exception) -> bool:
+    """Rate limit / quota / timeout / provider outage: worth retrying later rather than failing the email."""
+    return isinstance(e, LLMError) and bool(_TRANSIENT_LLM.search(str(e)))
+
+
+def _transcribe_attachment(llm, att, nv: "documents.NeedsVision", vision: dict) -> None:
+    """Image or scanned-PDF pages -> text through the AI model (read_image, which also falls back to the backup provider).
+    At most documents.MAX_IMAGES_PER_EMAIL images are read per email. A temporary provider error (rate limit, outage,
+    network) is re-raised so the whole message is retried later; any other error fails only this attachment."""
+    pages = []
+    for i, (mime, data) in enumerate(nv.images, 1):
+        if vision["images_read"] >= documents.MAX_IMAGES_PER_EMAIL:
+            break
+        vision["images_read"] += 1
+        try:
+            text = (llm.read_image(data, mime) or "").strip()
+        except LLMError as e:
+            if _TRANSIENT_LLM.search(str(e)):
+                raise
+            att.extraction_status = "FAILED"
+            att.extraction_error = f"the AI model could not read this {nv} (does the selected model support images?): {e}"[:500]
+            return
+        if text:
+            pages.append(f"--- page {i} ---\n{text}" if len(nv.images) > 1 else text)
+    if not pages:
+        reason = "too many images in this email; not read" if vision["images_read"] >= documents.MAX_IMAGES_PER_EMAIL \
+            else f"no readable text in this {nv}"
+        att.extraction_status, att.extraction_error = "SKIPPED", reason
+        return
+    att.extracted_text = "\n\n".join(pages)[:documents.MAX_TEXT_CHARS]
+    att.extraction_status, att.extraction_error = "DONE", None
+
+
 def _log_ai_fallback(db, msg, llm) -> None:
     """Record (once per event) that the backup AI provider handled part of this email."""
     events, llm_events = [], getattr(llm, "events", None)
@@ -141,6 +178,27 @@ def _log_ai_fallback(db, msg, llm) -> None:
         text = f"Main AI provider {ev['from']} failed, so {ev['to']} handled '{msg.subject[:60]}' ({ev['reason'][:120]})"
         log_activity(db, msg.org_id, "ai_fallback_used", "email", str(msg.id), text, meta=ev)
         notify(db, msg.org_id, "integration", "AI backup provider used", text[:300], dedupe_key=f"ai_fallback:{msg.org_id}")
+
+
+def _screen(msg, cls, profile: dict) -> dict | None:
+    """Deterministic guard after the AI classification: carrier replies to our postings and our own staff's coordination
+    emails are never loads, whatever the AI said. Changes cls in place; returns what was overridden (for the log)."""
+    if cls.category not in ai.EXTRACTABLE and cls.category != "UNKNOWN_NEEDS_REVIEW":
+        return None
+    new, why = None, ""
+    if screening.is_internal(msg.sender, profile):
+        if not screening.internal_wants_posting(msg.subject, msg.body_text):
+            new, why = "GENERAL_FREIGHT_COMMUNICATION", "internal email from our own staff"
+    else:
+        phrase = screening.carrier_reply_reason(msg.subject, msg.body_text)
+        if phrase:
+            new, why = "CARRIER_RESPONSE", f"carrier reply to our posting: \"{phrase}\""
+    if new is None:
+        return None
+    out = {"from": cls.category, "to": new, "why": why}
+    cls.category = new
+    cls.reasoning = f"[screened: {why}] {cls.reasoning}"[:2000]
+    return out
 
 
 def _find_existing_loads(db, msg, cls) -> list[Load]:
@@ -175,6 +233,8 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
     flat, notes = {}, []
     for key in FIELD_KEYS:
         cands = [c.model_dump() for c in ld.fields.get(key, [])]
+        if key == "customer_load_reference":  # a carrier's "MC 1238363" is not the customer's load number
+            cands = [c for c in cands if not screening.looks_like_carrier_id(c.get("value"))]
         r = resolve_candidates(key, cands, ref)
         if not cands:
             continue
@@ -241,6 +301,10 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
         issues.append({"code": "possible_duplicate", "kind": "duplicate", "severity": "error", "field": None, "message": dup.reason})
 
     valid = not any(i["severity"] == "error" for i in issues)
+    if valid and actor == "system" and rules.get("ai_review_enabled", True) and load.message_id is not None:
+        # automatic path only: a load a person has edited/approved is not second-guessed again
+        issues += _ai_review(db, load)
+        valid = not any(i["severity"] == "error" for i in issues)
     _save_validation(db, load, valid, issues, outcome.payload if valid else None)
     if valid:
         transition(db, load, S.READY_TO_POST, actor=actor)
@@ -249,6 +313,25 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
         notify(db, load.org_id, "review", "Load needs human review", f"{load.internal_load_id}: {issues_summary(issues)}",
                load_id=load.id, dedupe_key=f"review:{load.id}")
     return load
+
+
+def _ai_review(db: Session, load: Load) -> list[dict]:
+    """Second-opinion agent. A temporary AI outage is re-raised (the validate job waits and retries; the load is not posted
+    unchecked). Any other failure sends the load to a person rather than posting it unreviewed."""
+    try:
+        llm, cfg = review_llm(db, load.org_id)
+        issues, rec = reviewer.review_load(db, load, llm, cfg)
+    except LLMError as e:
+        if is_transient_llm_error(e):
+            raise
+        log_activity(db, load.org_id, "ai_review_failed", "load", str(load.id), f"{load.internal_load_id}: {str(e)[:200]}")
+        return [{"code": "ai_review_unavailable", "kind": "ai_review", "severity": "error", "field": None,
+                 "message": f"The AI reviewer could not check this load ({str(e)[:160]}). Check it and approve it manually."}]
+    text = (f"{load.internal_load_id}: AI reviewer ({rec.get('model')}) "
+            + ("approved" if not rec.get("errors") else f"flagged {rec['errors']} problem(s)")
+            + (f" - {rec['summary']}" if rec.get("summary") else ""))
+    log_activity(db, load.org_id, "ai_review", "load", str(load.id), text[:500], meta=rec)
+    return issues
 
 
 def issues_summary(issues: list[dict], n: int = 3) -> str:

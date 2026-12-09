@@ -8,6 +8,10 @@ DEFAULT_RULES = {
     "gmail_monitoring_enabled": True,
     "auto_extraction_enabled": True,
     "auto_posting_enabled": True,  # global kill switch
+    "ai_review_enabled": True,  # second AI agent re-checks every load against the email before it is posted automatically
+    # who "we" are: carrier replies to our postings and our own staff's emails never become loads (services/screening.py)
+    "company_profile": {"name": "", "mc_number": "", "email_domains": []},
+    "classification_model": "",  # optional cheaper model of the main provider for classifying emails (e.g. a Flash-Lite)
     "sender_filters": [],
     "subject_filters": [],
     "label_filters": ["INBOX"],
@@ -39,8 +43,10 @@ def get_rules(db: Session, org_id) -> dict:
 
 
 def save_rules(db: Session, org_id, config: dict) -> dict:
-    merged = _merge(DEFAULT_RULES, config)
+    """Partial update: keys not in config keep their saved values (a page that saves only its own settings must not
+    reset the others, e.g. the company profile)."""
     row = db.scalar(select(AutomationRule).where(AutomationRule.org_id == org_id))
+    merged = _merge(_merge(DEFAULT_RULES, row.config if row else {}), config)
     if row is None:
         db.add(AutomationRule(org_id=org_id, config=merged))
     else:

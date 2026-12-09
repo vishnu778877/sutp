@@ -49,8 +49,9 @@ export interface FieldMeta {
 }
 export interface Issue {
   code: string;
-  kind: "missing" | "invalid" | "conflict" | "low_confidence" | "unmapped" | "duplicate" | "business" | "extraction";
+  kind: "missing" | "invalid" | "conflict" | "low_confidence" | "unmapped" | "duplicate" | "business" | "extraction" | "ai_review";
   severity: "error" | "warning"; field: string | null; message: string;
+  suggested_value?: string | number | null; evidence?: string;
 }
 export interface Attachment { id: string; filename: string; mime_type: string; size_bytes: number; extraction_status: string }
 export interface PostingAttempt {
@@ -108,6 +109,7 @@ export interface LlmConfig {
 
 export interface Rules {
   gmail_monitoring_enabled: boolean; auto_extraction_enabled: boolean; auto_posting_enabled: boolean;
+  ai_review_enabled?: boolean;
   sender_filters: string[]; subject_filters: string[]; label_filters: string[];
   processing_start_date: string | null; trusted_senders: string[]; required_fields: string[];
   min_confidence: number;

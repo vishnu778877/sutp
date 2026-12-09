@@ -20,6 +20,7 @@ class Ctx:
     org: Organization
     role: str
     db: Session
+    session_id: str | None = None
 
     @property
     def org_id(self):
@@ -41,7 +42,7 @@ def current_ctx(request: Request, cred: HTTPAuthorizationCredentials | None = De
     member = db.query(OrganizationMember).filter_by(user_id=data["sub"], org_id=data["org"]).first()
     if user is None or not user.is_active or member is None:
         raise HTTPException(401, "Account disabled")
-    ctx = Ctx(user, db.get(Organization, data["org"]), member.role, db)
+    ctx = Ctx(user, db.get(Organization, data["org"]), member.role, db, str(sess.id))
     request.state.ctx = ctx
     return ctx
 

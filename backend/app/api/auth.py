@@ -90,14 +90,27 @@ def google_start():
     return resp
 
 
+class LogoutIn(BaseModel):
+    everywhere: bool = False
+
+
 @router.post("/auth/logout")
-def logout(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
-    from ..security import decode_token  # noqa
+def logout(body: LogoutIn | None = None, ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+    """Ends this browser's session only (other devices stay signed in), or every session with everywhere=true."""
     from datetime import datetime, timezone
-    # revoke every live session of this user in this org (simple, safe)
-    for s in db.scalars(select(UserSession).where(UserSession.user_id == ctx.user.id, UserSession.revoked_at.is_(None))):
+    q = select(UserSession).where(UserSession.user_id == ctx.user.id, UserSession.revoked_at.is_(None))
+    if not (body and body.everywhere):
+        q = q.where(UserSession.id == ctx.session_id)
+    for s in db.scalars(q):
         s.revoked_at = datetime.now(timezone.utc)
     return {"ok": True}
+
+
+@router.post("/auth/refresh")
+def refresh(ctx: Ctx = Depends(current_ctx)):
+    """A fresh token for the same session, so a signed-in browser stays signed in for as long as it is used. A session
+    that was signed out (revoked) cannot be refreshed."""
+    return {"access_token": create_token(ctx.user.id, ctx.org_id, ctx.session_id), "token_type": "bearer"}
 
 
 @router.get("/auth/me")

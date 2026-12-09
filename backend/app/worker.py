@@ -1,5 +1,6 @@
 """Background worker: python -m app.worker  (run any number of replicas)."""
 import logging
+import random
 import threading
 import time
 from sqlalchemy import select
@@ -32,9 +33,30 @@ def handle_job(db, job) -> None:
             notify(db, acct.org_id, "integration", "Gmail sync problem", str(e)[:300], dedupe_key=f"gmail_sync:{acct.id}")
             raise
     elif t == "process_message":
-        orch.process_message(db, p["message_id"])
+        try:
+            orch.process_message(db, p["message_id"])
+        except LLMError as e:
+            if not orch.is_transient_llm_error(e):
+                raise
+            # Rate limit / quota / outage on every configured AI provider (typical for free tiers during a burst of mail):
+            # wait and try again later WITHOUT using up an attempt, so the email is never dead-lettered just for that.
+            db.rollback()
+            with session_scope() as s:
+                msg = s.get(GmailMessage, p["message_id"])
+                if msg is not None:
+                    notify(s, msg.org_id, "integration", "AI provider busy - emails are queued",
+                           f"The AI provider is rate-limited or unavailable ({str(e)[:160]}). Waiting emails are retried "
+                           "automatically; nothing is lost.", dedupe_key="ai_busy")
+            raise orch.JobDeferred(random.uniform(60, 180), f"AI provider busy: {e}"[:400])
     elif t == "validate_load":
-        orch.validate_and_route(db, p["load_id"])
+        try:
+            orch.validate_and_route(db, p["load_id"])
+        except LLMError as e:
+            if not orch.is_transient_llm_error(e):
+                raise
+            # the AI review agent is rate-limited: the load waits (unposted) and is re-checked later, no attempt used up
+            db.rollback()
+            raise orch.JobDeferred(random.uniform(60, 180), f"AI reviewer busy: {e}"[:400])
         db.commit()
         from .models import Load
         load = db.get(Load, p["load_id"])

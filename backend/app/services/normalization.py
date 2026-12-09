@@ -1,7 +1,7 @@
 """Normalization: raw extracted strings -> canonical typed values, plus candidate resolution/conflict detection.
 Never invents values: unparseable input normalizes to None (and the validator reports it)."""
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from dateutil import parser as dparser
 
@@ -159,6 +159,15 @@ def norm_int(v):
     return int(round(n))
 
 
+_RELATIVE_DAY = re.compile(r"(?:pick\s*up\s+|pu\s+)?(today|tonight|asap|now|ready(?:\s+now|\s+today)?|tomorrow|tmrw|tmr)[.!]*")
+
+
+_WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+_WEEKDAY = re.compile(r"\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
+                      r"|sun(?:day)?)\b\.?", re.I)
+_MONTH_WORD = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\b", re.I)
+
+
 def norm_date(v, ref: date | None = None) -> str | None:
     """-> ISO date. Missing year -> next occurrence on/after the email's received date (`ref`)."""
     s = _s(v)
@@ -166,16 +175,30 @@ def norm_date(v, ref: date | None = None) -> str | None:
         return None
     from ..timeutil import business_today
     ref = ref or business_today()
+    rel = _RELATIVE_DAY.fullmatch(s.strip().lower())
+    if rel:  # "today", "tonight", "Ready" (= ready to load now), "tomorrow": relative to the day the email arrived
+        return (ref + timedelta(days=1 if rel.group(1) in ("tomorrow", "tmrw", "tmr") else 0)).isoformat()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         try:
             return date.fromisoformat(s).isoformat()
         except ValueError:
             return None
     has_year = bool(re.search(r"\b(19|20)\d{2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2}\b", s))
-    try:
-        d = dparser.parse(s, default=datetime(ref.year, 1, 1), dayfirst=False, fuzzy=True).date()
+    has_month = bool(_MONTH_WORD.search(s) or re.search(r"\b\d{1,2}[/.-]\d{1,2}\b", s))
+    wd = _WEEKDAY.search(s)
+    if wd and not has_month and not re.search(r"\d", s):  # "Monday", "pickup Wed": the next such day from the email date
+        target = _WEEKDAYS.index(wd.group(1).lower()[:3])
+        return (ref + timedelta(days=(target - ref.weekday()) % 7)).isoformat()
+    try:  # no month written ("week of the 14th"): the email's month, not January
+        d = dparser.parse(s, default=datetime(ref.year, ref.month, 1), dayfirst=False, fuzzy=True).date()
     except (ValueError, OverflowError, TypeError):
         return None
+    if not has_month and not has_year and d < ref:  # "the 3rd" written on Dec 7 = Jan 3
+        nxt = date(ref.year + (ref.month == 12), ref.month % 12 + 1, 1)
+        try:
+            return nxt.replace(day=d.day).isoformat()
+        except ValueError:
+            return None
     if not has_year and d < ref:
         try:
             d = d.replace(year=d.year + 1)
@@ -262,6 +285,9 @@ def raw_present(raw: Any) -> bool:
     return raw is not None and str(raw).strip() != ""
 
 
+_ALTERNATIVES = re.compile(r"_contact_(name|phone|email)$")
+
+
 def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None) -> dict:
     """candidates: [{value, source, confidence, evidence}] -> resolved field.
     Conflict = two or more candidates whose *normalized* values differ. We never pick a winner on conflict."""
@@ -278,6 +304,12 @@ def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None
     distinct = {}
     for c in usable:
         distinct.setdefault(str(c["value"]).lower(), []).append(c)
+    if len(distinct) > 1 and _ALTERNATIVES.search(key):
+        # "Contact: Luis 949-835-0242 / Flavio 949-835-0246" lists people to call, not a disagreement: use the first, keep all
+        cl = [{"value": c["value"], "source": c.get("source"), "confidence": c.get("confidence"), "evidence": c.get("evidence")}
+              for c in usable]
+        return {"value": usable[0]["value"], "confidence": usable[0].get("confidence"), "source": usable[0].get("source"),
+                "evidence": usable[0].get("evidence"), "conflict": False, "candidates": cl}
     if len(distinct) > 1:
         return {"value": None, "confidence": min(c.get("confidence") or 0 for c in usable), "source": None, "evidence": None,
                 "conflict": True, "candidates": [{"value": c["value"], "source": c.get("source"),

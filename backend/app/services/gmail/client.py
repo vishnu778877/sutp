@@ -171,6 +171,8 @@ def parse_message(msg: dict) -> dict:
         mime = part.get("mimeType", "")
         body = part.get("body", {})
         fn = part.get("filename") or ""
+        if not fn and mime.startswith("image/") and body.get("attachmentId"):
+            fn = f"inline-image-{len(atts) + 1}.{mime.split('/', 1)[1]}"  # pasted screenshot without a name
         if fn and (body.get("attachmentId") or body.get("data")):
             atts.append({"filename": fn, "mime_type": mime, "size": body.get("size", 0),
                          "attachment_id": body.get("attachmentId"), "inline_data": body.get("data")})

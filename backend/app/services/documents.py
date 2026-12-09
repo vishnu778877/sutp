@@ -1,18 +1,42 @@
-"""Attachment storage + text extraction (PDF, XLSX, XLS, CSV, DOCX) and HTML email -> text."""
+"""Attachment storage + text extraction and HTML email -> text.
+
+Text formats (PDF, XLSX, XLS, CSV, DOCX, DOC, TXT, EML) are converted to text here. Images, and PDFs without a text layer
+(scans), cannot be read locally: extract_text raises NeedsVision with prepared page images, and the caller has the AI
+model transcribe them (see ai.transcribe_images). The transcript then becomes the attachment's text, so the usual
+evidence check (every extracted value must quote its source) still applies."""
 import csv
+import email
 import io
 import os
 import re
+import struct
 import uuid
+from email import policy
 from pathlib import Path
 from bs4 import BeautifulSoup
 from ..config import get_settings
 
-IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
-SUPPORTED_EXT = {".pdf", ".xlsx", ".xls", ".csv", ".docx", *IMAGE_MIME}
-MIN_IMAGE_BYTES = 6_000     # smaller images are logos/tracking pixels/signature icons, not a load screenshot
-MAX_IMAGES_PER_EMAIL = 5
+TEXT_EXT = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".doc", ".txt", ".eml"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+SUPPORTED_EXT = TEXT_EXT | IMAGE_EXT
 MAX_TEXT_CHARS = 60_000
+
+# attachments that arrive without a usable extension are typed by their MIME type
+MIME_EXT = {
+    "application/pdf": ".pdf", "text/csv": ".csv", "text/plain": ".txt", "message/rfc822": ".eml",
+    "application/msword": ".doc", "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
+    "image/bmp": ".bmp", "image/tiff": ".tiff",
+}
+
+# images sent to the model: longest side capped (enough for small print on a load sheet), JPEG re-encoded
+IMAGE_MAX_SIDE = 2000
+MIN_IMAGE_SIDE = 120          # smaller than this is a logo / signature / tracking pixel, not a load document
+MIN_IMAGE_AREA = 60_000
+MAX_PDF_SCAN_PAGES = 5
+MAX_IMAGES_PER_EMAIL = 8      # AI image reads per email (a scanned PDF page counts as one image)
 
 
 # ---------------- storage (private) ----------------
@@ -73,6 +97,20 @@ def make_storage_key(org_id, message_id, filename: str) -> str:
     return f"{org_id}/{message_id}/{uuid.uuid4().hex}_{safe_filename(filename)}"
 
 
+def effective_filename(filename: str, mime_type: str) -> str:
+    """Give an attachment a supported extension from its MIME type when its own name has none (e.g. a forwarded
+    message named after its subject, or an inline image without a name)."""
+    name = (filename or "").strip() or "attachment"
+    if Path(name.lower()).suffix in SUPPORTED_EXT:
+        return name
+    ext = MIME_EXT.get((mime_type or "").split(";")[0].strip().lower())
+    return name + ext if ext else name
+
+
+def is_image(filename: str) -> bool:
+    return Path((filename or "").lower()).suffix in IMAGE_EXT
+
+
 # ---------------- HTML ----------------
 def html_to_text(html: str) -> str:
     soup = BeautifulSoup(html or "", "html.parser")
@@ -94,9 +132,37 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
 
 
+def choose_body(text_plain: str, text_html: str) -> str:
+    """The email body to analyse. Prefer the plain-text part, unless it is only a stub of the HTML part ("view this email
+    in your browser", or a plain part missing the HTML load table): then the HTML converted to text is used."""
+    plain = (text_plain or "").strip()
+    if not text_html:
+        return plain
+    html = html_to_text(text_html)
+    if not plain:
+        return html
+    if len(html) > len(plain) * 1.5 + 100:
+        return html
+    if "<table" in text_html.lower() and plain.count("|") < 2 and html.count("|") >= 2 and len(html) >= len(plain) * 0.9:
+        return html  # the HTML has a table whose rows/columns the plain version flattened
+    return plain
+
+
 # ---------------- attachments ----------------
 class UnsupportedAttachment(Exception):
     pass
+
+
+class NeedsVision(Exception):
+    """The attachment has no machine-readable text (an image or a scanned PDF); `images` are (mime, bytes) to transcribe."""
+
+    def __init__(self, images: list[tuple[str, bytes]], reason: str):
+        super().__init__(reason)
+        self.images = images
+
+
+class ImageTooSmall(Exception):
+    """A logo, signature image or tracking pixel: not worth an AI call."""
 
 
 def extract_text(filename: str, data: bytes) -> str:
@@ -111,7 +177,53 @@ def extract_text(filename: str, data: bytes) -> str:
         return _csv(data)
     if ext == ".docx":
         return _docx(data)
+    if ext == ".doc":
+        return _doc(data)
+    if ext == ".txt":
+        return _cap(_decode(data))
+    if ext == ".eml":
+        return _eml(data)
+    if ext in IMAGE_EXT:
+        raise NeedsVision([prepare_image(data)], "image attachment")
     raise UnsupportedAttachment(f"unsupported attachment type {ext or '(none)'}")
+
+
+def _decode(data: bytes) -> str:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeError:
+            continue
+    return data.decode("latin-1")
+
+
+# ---------------- images ----------------
+def prepare_image(data: bytes) -> tuple[str, bytes]:
+    """Validate an image and re-encode it as a JPEG the AI providers all accept (first frame only, longest side capped)."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.seek(0)
+        img.load()
+    except (UnidentifiedImageError, OSError, ValueError) as e:
+        raise ValueError(f"image could not be opened: {e}") from e
+    w, h = img.size
+    if min(w, h) < MIN_IMAGE_SIDE or w * h < MIN_IMAGE_AREA:
+        raise ImageTooSmall(f"image is only {w}x{h} pixels (logo or signature)")
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, "white")  # transparent screenshots otherwise turn black
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    img.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return "image/jpeg", out.getvalue()
 
 
 def _cap(text: str) -> str:
@@ -131,8 +243,39 @@ def _pdf(data: bytes) -> str:
     if len(text) < 20:
         text = _ocr_pdf(data) or text
         if len(text) < 20:
-            raise ValueError("PDF has no extractable text (scanned image). Install OCR (pytesseract + pdf2image) or review manually.")
+            images = _pdf_page_images(reader)
+            if images:
+                raise NeedsVision(images, "scanned PDF")
+            raise ValueError("PDF has no extractable text and no readable page images; review it manually.")
     return _cap(text)
+
+
+def _pdf_page_images(reader) -> list[tuple[str, bytes]]:
+    """The scanned page images of a PDF without a text layer (first pages only), prepared for the AI model."""
+    out = []
+    for page in reader.pages[:MAX_PDF_SCAN_PAGES]:
+        try:
+            imgs = list(page.images)
+        except Exception:
+            continue
+        # a scanned page is normally one full-page image; take the largest so logos / stamps are not sent separately
+        best = None
+        for im in imgs:
+            try:
+                size = im.image.size[0] * im.image.size[1]
+            except Exception:
+                continue
+            if best is None or size > best[0]:
+                best = (size, im)
+        if best is None:
+            continue
+        buf = io.BytesIO()
+        try:
+            best[1].image.save(buf, "PNG")
+            out.append(prepare_image(buf.getvalue()))
+        except (ImageTooSmall, ValueError, OSError):
+            continue
+    return out
 
 
 def _ocr_pdf(data: bytes) -> str:  # optional OCR path
@@ -172,12 +315,7 @@ def _xls(data: bytes) -> str:
 
 
 def _csv(data: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-16", "latin-1"):
-        try:
-            text = data.decode(enc)
-            break
-        except UnicodeError:
-            continue
+    text = _decode(data)
     try:
         dialect = csv.Sniffer().sniff(text[:4096])
     except csv.Error:
@@ -193,3 +331,117 @@ def _docx(data: bytes) -> str:
         for row in t.rows:
             parts.append(" | ".join(c.text.strip() for c in row.cells))
     return _cap("\n".join(parts))
+
+
+# ---------------- legacy Word (.doc, Word 97-2003) ----------------
+def _doc(data: bytes) -> str:
+    """Text of a Word 97-2003 document, read through its piece table ([MS-DOC] FIB -> Clx -> PlcPcd)."""
+    import olefile
+    if not olefile.isOleFile(io.BytesIO(data)):
+        raise ValueError("not a Word 97-2003 .doc file")
+    ole = olefile.OleFileIO(io.BytesIO(data))
+    try:
+        if not ole.exists("WordDocument"):
+            raise ValueError("not a Word document (no WordDocument stream)")
+        wd = ole.openstream("WordDocument").read()
+        if len(wd) < 0x01AA or struct.unpack_from("<H", wd, 0)[0] != 0xA5EC:
+            raise ValueError("unsupported .doc format (pre-Word 97 or damaged)")
+        flags = struct.unpack_from("<H", wd, 0x0A)[0]
+        if flags & 0x0100:
+            raise ValueError("the .doc file is password protected")
+        table_name = "1Table" if flags & 0x0200 else "0Table"
+        if not ole.exists(table_name):
+            raise ValueError("damaged .doc file (missing table stream)")
+        table = ole.openstream(table_name).read()
+        fc_clx, lcb_clx = struct.unpack_from("<II", wd, 0x01A2)
+        text = _doc_piece_text(wd, table[fc_clx:fc_clx + lcb_clx])
+    finally:
+        ole.close()
+    # Word control characters: paragraph \r, cell/row end \x07, page/section breaks, field markers
+    text = text.replace("\x07\x07", "\n").replace("\r\x07", "\n").replace("\x07", " | ")  # cell end + row end = new row.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
+    text = re.sub(r"\x13[^\x14\x15]*\x14?", "", text).replace("\x15", "")  # field codes: keep the shown result only
+    text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
+    if len(text) < 5:
+        raise ValueError("the .doc file has no readable text")
+    return _cap(text)
+
+
+def _doc_piece_text(wd: bytes, clx: bytes) -> str:
+    i = 0
+    while i < len(clx) and clx[i] == 0x01:  # Prc entries (formatting) come first: skip them
+        i += 3 + struct.unpack_from("<h", clx, i + 1)[0]
+    if i >= len(clx) or clx[i] != 0x02:
+        raise ValueError("damaged .doc file (no piece table)")
+    lcb = struct.unpack_from("<I", clx, i + 1)[0]
+    plc = clx[i + 5:i + 5 + lcb]
+    n = (lcb - 4) // 12
+    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
+    out = []
+    for k in range(n):
+        fc = struct.unpack_from("<I", plc, (n + 1) * 4 + k * 8 + 2)[0]
+        count = cps[k + 1] - cps[k]
+        if count <= 0:
+            continue
+        if fc & 0x40000000:  # compressed: one cp1252 byte per character
+            start = (fc & ~0x40000000) // 2
+            out.append(wd[start:start + count].decode("cp1252", errors="replace"))
+        else:
+            out.append(wd[fc:fc + 2 * count].decode("utf-16-le", errors="replace"))
+        if sum(len(p) for p in out) > MAX_TEXT_CHARS:
+            break
+    return "".join(out)
+
+
+# ---------------- forwarded email (.eml / message/rfc822) ----------------
+def rfc822_bytes(part) -> bytes:
+    """Raw bytes of an attached email (a message/rfc822 part). Standard forwards embed the message as 7bit/8bit, but some
+    clients base64- or quoted-printable-encode it; Python then parses the still-encoded text as an empty message."""
+    import base64
+    import quopri
+    cte = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
+    inner = part.get_payload(0) if part.is_multipart() else part.get_payload()
+    if cte in ("base64", "quoted-printable"):
+        enc = inner.get_payload() if hasattr(inner, "get_payload") and not inner.is_multipart() else str(inner)
+        enc = enc if isinstance(enc, str) else str(enc)
+        try:
+            return base64.b64decode(enc) if cte == "base64" else quopri.decodestring(enc.encode())
+        except Exception:
+            pass
+    return inner.as_bytes() if hasattr(inner, "as_bytes") else bytes(inner)
+
+
+def _eml(data: bytes, depth: int = 0) -> str:
+    """A forwarded / attached email: its headers, body, and the text of its own (non-image) attachments."""
+    msg = email.message_from_bytes(data, policy=policy.default)
+    lines = [f"[Forwarded email] From: {msg.get('From', '')}", f"Subject: {msg.get('Subject', '')}", f"Date: {msg.get('Date', '')}", ""]
+
+    def body(kind):
+        try:
+            part = msg.get_body(preferencelist=(kind,))
+            return part.get_content() if part is not None else ""
+        except Exception:
+            return ""
+    lines.append(choose_body(body("plain"), body("html")))
+    for part in msg.iter_attachments():
+        name = effective_filename(part.get_filename() or "", part.get_content_type())
+        ext = Path(name.lower()).suffix
+        try:
+            if part.get_content_type() == "message/rfc822":
+                if depth >= 2:
+                    continue
+                text = _eml(rfc822_bytes(part), depth + 1)
+            elif ext in TEXT_EXT and ext != ".eml":
+                payload = part.get_payload(decode=True)
+                if not payload:
+                    continue
+                text = extract_text(name, payload)
+            else:
+                lines.append(f"\n[Attachment not read: {name}]")
+                continue
+        except Exception:  # an unreadable nested file must not lose the forwarded email itself
+            lines.append(f"\n[Attachment not read: {name}]")
+            continue
+        lines.append(f"\n[Attachment: {name}]\n{text}")
+    return _cap("\n".join(lines).strip())

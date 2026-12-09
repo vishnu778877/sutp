@@ -9,7 +9,7 @@ from ...config import get_settings
 from ...models import (ConnectedEmailAccount, GmailAttachment, GmailMessage, GmailSyncState, utcnow)
 from ...security import decrypt, encrypt
 from ..activity import log_activity, notify
-from ..documents import SUPPORTED_EXT, get_storage, make_storage_key
+from ..documents import SUPPORTED_EXT, effective_filename, get_storage, make_storage_key
 from ..jobs import enqueue
 from ..rules import get_rules
 from .client import GmailApiError, GmailAuthRevoked, GmailClient, parse_message, sha256
@@ -227,8 +227,8 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
         if not passes_filters(rules, parsed["sender"], parsed["subject"], parsed["received_at"]):
             stats["skipped"] += 1
             continue
-        from ..documents import html_to_text
-        body = parsed["text_plain"].strip() or html_to_text(parsed["text_html"])
+        from ..documents import choose_body
+        body = choose_body(parsed["text_plain"], parsed["text_html"])
         msg = GmailMessage(org_id=account.org_id, account_id=account.id, gmail_message_id=mid,
                            gmail_thread_id=parsed["thread_id"] or mid, sender=parsed["sender"][:500],
                            subject=parsed["subject"], received_at=parsed["received_at"], label_ids=parsed["label_ids"],
@@ -254,9 +254,10 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
 
 
 def _store_attachment(db, client, account, msg, mid, a) -> None:
-    ext = Path(a["filename"].lower()).suffix
+    filename = effective_filename(a["filename"], a["mime_type"])
+    ext = Path(filename.lower()).suffix
     row = GmailAttachment(org_id=account.org_id, message_id=msg.id, gmail_attachment_id=a.get("attachment_id"),
-                          filename=a["filename"][:500], mime_type=a["mime_type"], size_bytes=a.get("size") or 0)
+                          filename=filename[:500], mime_type=a["mime_type"], size_bytes=a.get("size") or 0)
     db.add(row)
     max_bytes = get_settings().max_attachment_bytes
     if ext not in SUPPORTED_EXT:
@@ -280,7 +281,7 @@ def _store_attachment(db, client, account, msg, mid, a) -> None:
             return
         row.size_bytes = len(data)
         row.sha256 = sha256(data)
-        row.storage_key = make_storage_key(account.org_id, msg.id, a["filename"])
+        row.storage_key = make_storage_key(account.org_id, msg.id, filename)
         get_storage().put(row.storage_key, data)
     except GmailAuthRevoked:
         raise

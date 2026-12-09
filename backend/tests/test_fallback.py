@@ -203,3 +203,31 @@ def test_read_image_gemini_and_openai_shapes():
     assert g.read_image(b"\x89PNGxx", "image/png") == "Dallas | Atlanta" and "inlineData" in seen["body"]
     o = LLMClient("openai_compatible", "m", "k", base_url="https://x.test/v1", http=http)
     assert o.read_image(b"\x89PNGxx", "image/png") == "Dallas | Atlanta" and "image_url" in seen["body"]
+
+
+@pytest.mark.parametrize("err, deferred", [("gemini HTTP 429: quota; openai_compatible HTTP 429: TPM", True),
+                                           ("gemini request failed: ReadTimeout", True),
+                                           ("gemini HTTP 400: API key not valid", False)])
+def test_busy_ai_postpones_email_without_using_an_attempt(org, monkeypatch, err, deferred):
+    from app import worker
+    from app.models import BackgroundJob, GmailMessage, Notification
+    from app.services.jobs import enqueue
+
+    class Busy:
+        def generate_json(self, *a, **k):
+            raise LLMError(err)
+
+    monkeypatch.setattr(orch, "active_llm", lambda db, org_id: (Busy(), SimpleNamespace(provider="p", model="m")))
+    mid = add_message(org, body_for_complete())
+    with session_scope() as db:
+        enqueue(db, "process_message", {"message_id": str(mid)}, org_id=org["org_id"], dedupe_key=f"msg:{mid}")
+    assert worker.run_one()
+    with session_scope() as db:
+        job = db.scalar(select(BackgroundJob))
+        msg = db.get(GmailMessage, mid)
+        notes = db.scalars(select(Notification).where(Notification.title.like("AI provider busy%"))).all()
+        if deferred:  # waits and retries; the attempt is given back, so a long rate limit can never dead-letter the email
+            assert job.status == "PENDING" and job.attempts == 0 and "AI provider busy" in job.last_error
+            assert msg.status == "RECEIVED" and len(notes) == 1
+        else:  # a real configuration error still counts as a failed attempt
+            assert job.attempts == 1 and not notes

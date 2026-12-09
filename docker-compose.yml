@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: automate
       POSTGRES_PASSWORD: automate
@@ -13,6 +14,7 @@ services:
       retries: 10
   api:
     build: ./backend
+    restart: unless-stopped
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://automate:automate@db:5432/automate
@@ -23,6 +25,7 @@ services:
     volumes: [attachments:/data/attachments]
   worker:
     build: ./backend
+    restart: unless-stopped
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://automate:automate@db:5432/automate
@@ -31,6 +34,7 @@ services:
     command: python -m app.worker
     volumes: [attachments:/data/attachments]
   frontend:
+    restart: unless-stopped
     build:
       context: ./frontend
       args:

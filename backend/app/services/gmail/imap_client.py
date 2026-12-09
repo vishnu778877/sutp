@@ -169,6 +169,40 @@ def stable_ids(msg_id_header: str, references: str, in_reply_to: str, fallback: 
     return mid, (_h(root) if root else mid)
 
 
+def _collect_attachments(part, atts: list, top: bool = False) -> None:
+    """Every attachment in the MIME tree, not only the top level: inline images inside multipart/related (pasted
+    screenshots) and forwarded emails (message/rfc822, kept whole as one .eml) included. The body text parts are skipped."""
+    ctype = part.get_content_type()
+    if ctype == "message/rfc822" and not top:
+        try:
+            from ..documents import rfc822_bytes
+            data = rfc822_bytes(part)
+        except Exception:
+            return
+        name = part.get_filename() or f"forwarded-message-{len(atts) + 1}.eml"
+        atts.append({"filename": name, "mime_type": ctype, "size": len(data), "attachment_id": None, "data": data})
+        return
+    if part.is_multipart():
+        for p in part.iter_parts():
+            _collect_attachments(p, atts)
+        return
+    if top:
+        return  # a single-part message is just its body
+    fn = part.get_filename()
+    disposition = part.get_content_disposition()
+    if not fn:
+        if part.get_content_maintype() == "image":
+            fn = f"inline-image-{len(atts) + 1}.{part.get_content_subtype()}"
+        elif disposition == "attachment":
+            fn = f"attachment-{len(atts) + 1}"
+        else:
+            return  # body text / html
+    data = part.get_payload(decode=True)
+    if data is None:
+        return
+    atts.append({"filename": fn, "mime_type": ctype, "size": len(data), "attachment_id": None, "data": data})
+
+
 def parse_rfc822(raw: bytes, folder: str, fallback_id: str) -> dict:
     """Raw message -> same shape as gmail.client.parse_message (+ attachments carry `data`)."""
     msg = email.message_from_bytes(raw, policy=policy.default)
@@ -183,15 +217,7 @@ def parse_rfc822(raw: bytes, folder: str, fallback_id: str) -> dict:
 
     atts = []
     try:
-        for part in msg.iter_attachments():
-            fn = part.get_filename()
-            if not fn:
-                continue
-            data = part.get_payload(decode=True)
-            if data is None:
-                continue
-            atts.append({"filename": fn, "mime_type": part.get_content_type(), "size": len(data), "attachment_id": None,
-                         "data": data})
+        _collect_attachments(msg, atts, top=True)
     except Exception as e:  # malformed MIME must not lose the message body
         log.warning("attachment parse failed: %s", type(e).__name__)
     mid, tid = stable_ids(str(msg.get("Message-ID", "")).strip(), str(msg.get("References", "")),

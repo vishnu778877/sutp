@@ -15,8 +15,9 @@ from .llm.providers import LLMClient, LLMError, LLMResult, LLMTruncated
 DEFAULT_MAX_TOKENS = 8000
 RETRY_MAX_TOKENS = 30000  # second attempt when the first reply was cut off (Gemini 2.5 / Claude / GPT-4-class models allow this)
 
-CATEGORIES = ["NEW_LOAD", "MULTIPLE_LOADS", "LOAD_UPDATE", "LOAD_CANCELLATION", "RATE_CONFIRMATION",
+CATEGORIES = ["NEW_LOAD", "MULTIPLE_LOADS", "LOAD_UPDATE", "LOAD_CANCELLATION", "RATE_CONFIRMATION", "CARRIER_RESPONSE",
               "GENERAL_FREIGHT_COMMUNICATION", "NON_LOAD_EMAIL", "UNKNOWN_NEEDS_REVIEW"]
+NOT_A_LOAD = {"NON_LOAD_EMAIL", "GENERAL_FREIGHT_COMMUNICATION", "CARRIER_RESPONSE"}
 EXTRACTABLE = {"NEW_LOAD", "MULTIPLE_LOADS", "LOAD_UPDATE"}
 
 INJECTION_GUARD = (
@@ -55,9 +56,12 @@ class Extraction(BaseModel):
 CLASSIFY_SYSTEM = f"""You classify inbound emails for a freight brokerage. {INJECTION_GUARD}
 Categories: NEW_LOAD (one new load to haul), MULTIPLE_LOADS (several loads in one email/attachment), LOAD_UPDATE (changes details of an
 already-communicated load), LOAD_CANCELLATION, RATE_CONFIRMATION (carrier rate con / confirmation of booked load, not a posting request),
+CARRIER_RESPONSE (a carrier or dispatcher replying to, asking about, or offering a truck for a load the brokerage posted),
 GENERAL_FREIGHT_COMMUNICATION (freight talk without a postable load), NON_LOAD_EMAIL (marketing, personal, unrelated),
 UNKNOWN_NEEDS_REVIEW (cannot tell). The word "load" alone does not make a new load. A reply or forward quoting an earlier load
-without new load details is not a NEW_LOAD. Return JSON: {{"category","is_freight_related","confidence"(0-1),"reasoning",
+without new load details is not a NEW_LOAD. Judge the email together with its attachments: the load details are often only
+in an attachment (spreadsheet, PDF, document, image transcript) while the body just says "see attached"; classify by what the
+attachments contain. Return JSON: {{"category","is_freight_related","confidence"(0-1),"reasoning",
 "refers_to_customer_reference"(string|null),"is_forward_or_reply"(bool),"estimated_load_count"(int)}}."""
 
 
@@ -75,7 +79,14 @@ Rules:
 - "source" must be exactly one of the provided document ids. "evidence" must be a short verbatim quote from that document that supports the value.
 - NEVER invent or infer values that are not stated. If a value is not present, omit the field. Do not guess a state, ZIP, date, weight, or equipment.
 - confidence reflects how clearly the document states the value (0.95+ explicit and unambiguous, <0.7 uncertain/ambiguous).
-- Keep dates/times as written in the document (do not reformat). Weight in the unit given. Copy rate as a number if explicit.
+- Keep dates/times as written in the document (do not reformat). Copy rate as a number if explicit.
+- weight: give the value as text WITH its unit, e.g. "40,000 lbs" or "19531 kg". If the unit appears only in a table/column
+  header (e.g. "WEIGHT(KG)"), still attach it to the value.
+- Statements that apply to ALL loads of the email (e.g. "**** MUST HAVE TARPS - FLAT BED TRUCKS ****", "ALL LOADS REQUIRE
+  TARPS", "We only load Flat Beds") belong to EVERY load: give each load that equipment_type / requirement, citing that sentence,
+  unless the load's own line says otherwise.
+- pickup_date: copy relative dates as written ("today", "tomorrow", "Ready" / "Ready now" = ready to load now, "week of the
+  14th"); they are resolved against the email date. Never invent a date that is not written.
 - Pickup = origin, delivery = destination. Quoted/forwarded earlier messages still count as sources but prefer the newest message's values.
 - If the documents contain no postable load, return {{"loads": []}}."""
 
@@ -86,7 +97,25 @@ def _norm_for_match(s: str) -> str:
 
 def evidence_in_source(evidence: str, source_text: str) -> bool:
     e = _norm_for_match(evidence)
+    if len(e) == 1 and e.isdigit():  # a single-digit count from a table ("Loads 4"): must stand alone as a number
+        return re.search(rf"(?<![\d.,]){e}(?![\d.,]*\d)", source_text) is not None
     return len(e) >= 2 and e in _norm_for_match(source_text)
+
+
+_UNIT_WORD = re.compile(r"[a-z]", re.I)
+_KG_HEADER = re.compile(r"weight\W{0,3}(kg|kgs|kilo)", re.I)
+_KG_ANY = re.compile(r"\d\s*(kg|kgs|kilos?|kilograms?)\b|\b(kg|kgs|kilograms?)\b", re.I)
+_LB_ANY = re.compile(r"\b(lb|lbs|pounds?)\b", re.I)
+
+
+def weight_with_unit(value, source_text: str):
+    """The model sometimes returns a bare number when the unit is only in a column header ("WEIGHT(KG) ... 19531"), which
+    would then be read as pounds. Attach 'kg' when the source clearly uses kilograms (a 'weight (kg)' header, or kg and no lbs)."""
+    if value is None or _UNIT_WORD.search(str(value)):
+        return value
+    if _KG_HEADER.search(source_text) or (_KG_ANY.search(source_text) and not _LB_ANY.search(source_text)):
+        return f"{value} kg"
+    return value
 
 
 def _build_user(subject: str, sender: str, received: str, docs: list[dict]) -> str:
@@ -96,14 +125,28 @@ def _build_user(subject: str, sender: str, received: str, docs: list[dict]) -> s
     return "\n\n".join(parts)
 
 
+CLASSIFY_BODY_CHARS = 20_000
+CLASSIFY_ATTACHMENT_CHARS = 8_000      # per attachment: enough to recognise a load sheet
+CLASSIFY_ATTACHMENTS_TOTAL = 30_000    # all attachments together, so a mail with many files stays a reasonable prompt
+
+
 def classify_email(llm: LLMClient, *, subject: str, sender: str, received: str, body: str, attachment_names: list[str],
-                   attachment_docs: list[dict] | None = None) -> tuple[Classification, LLMResult]:
+                   attachment_docs: list[dict] | None = None, company: str = "") -> tuple[Classification, LLMResult]:
+    """company: who 'we' are (screening.company_context), so replies from carriers and our own staff are recognized."""
     # include the start of each attachment (PDF/sheet/screenshot text): many freight emails say only "see attached"
-    docs = [{"id": "email_body", "text": body[:20000]}] + [{"id": d["id"], "text": d["text"][:3000]} for d in (attachment_docs or [])]
+    docs = [{"id": "email_body", "text": body[:CLASSIFY_BODY_CHARS]}]
+    budget = CLASSIFY_ATTACHMENTS_TOTAL
+    for d in attachment_docs or []:
+        if budget <= 0:
+            break
+        chunk = d["text"][:min(CLASSIFY_ATTACHMENT_CHARS, budget)]
+        budget -= len(chunk)
+        docs.append({"id": d["id"], "text": chunk + ("\n[...truncated]" if len(chunk) < len(d["text"]) else "")})
     user = _build_user(subject, sender, received, docs)
     if attachment_names:
         user += "\n\nAttachment filenames: " + ", ".join(attachment_names)
-    return _call_validated(llm, CLASSIFY_SYSTEM, user, Classification)
+    system = f"{CLASSIFY_SYSTEM}\n{company}" if company else CLASSIFY_SYSTEM
+    return _call_validated(llm, system, user, Classification)
 
 
 def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, docs: list[dict]
@@ -127,6 +170,8 @@ def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, d
                 elif not evidence_in_source(c.evidence, src_text):
                     dropped.append({"field": key, "value": c.value, "reason": "evidence not found in source"})
                 else:
+                    if key == "weight":
+                        c.value = weight_with_unit(c.value, src_text)
                     kept.append(c)
             if kept:
                 clean[key] = kept

@@ -93,4 +93,18 @@ DEFAULT_COMMODITY_SYNONYMS = {
     "auto parts": 11, "appliances": 9, "building materials": 84, "plastic": 81, "plastics": 81, "brick": 94,
     "stone": 96, "salt": 105, "hay": 98, "mulch": 102, "food": 25, "non-perishable food": 25, "tires": 54,
     "rubber": 54, "paper": 35, "pallets": 75, "palletized freight": 75, "electronics": 70, "textiles": 69,
+    # common wording in shipper emails
+    "dry goods": 75, "boxes": 75, "boxed goods": 75, "consumer goods": 75, "retail goods": 75, "mixed freight": 75,
+    "canned goods": 25, "canned food": 25, "groceries": 25, "grocery": 25, "snacks": 25, "food products": 25,
+    "frozen": 26, "ice cream": 26, "beer": 5, "wine": 5, "liquor": 5, "spirits": 5,
+    "apparel": 8, "clothing": 8, "garments": 8, "books": 1, "magazines": 1, "printed materials": 1,
+    "fabric": 69, "cotton": 69, "cardboard": 35, "newsprint": 35, "kraft paper": 35,
+    "steel beams": 76, "rebar": 76, "coils": 59, "pipe": 57, "lumber products": 40, "plywood": 78, "osb": 78,
+    "timber": 40, "wood": 78, "logs": 40, "tile": 60, "roofing": 83, "shingles": 83, "drywall": 88, "insulation": 87,
+    "flooring": 86, "carpet": 16, "concrete": 82, "cement": 15, "fertilizer": 12, "bagged goods": 12, "seed": 28,
+    "corn": 28, "wheat": 28, "soybeans": 28, "batteries": 13, "engines": 23, "motors": 23, "generators": 27,
+    "tractors": 61, "heavy equipment": 19, "construction equipment": 19, "auto": 11, "car parts": 11,
+    "motorcycles": 45, "household goods": 64, "used goods": 64, "chemicals": 17, "lubricants": 39, "motor oil": 39,
+    "medical supplies": 71, "hospital supplies": 71, "lighting": 37, "lamps": 37, "plastic products": 81,
+    "foam": 92, "fencing": 93, "pavers": 95, "marble": 106, "sod": 103, "containers": 101,
 }

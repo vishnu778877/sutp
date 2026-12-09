@@ -15,7 +15,7 @@ Gmail sync ─► process_message ─► classify ─► extract ─► normaliz
 | `frontend/` | Next.js 15 + Tailwind dashboard (proxies `/api/*` to the backend) |
 | `docs/API_CONTRACT.md` | REST contract between them |
 
-Backend modules (`backend/app/services`): `gmail/` (OAuth, API, sync, Pub/Sub verify), `documents.py` (PDF/XLSX/XLS/CSV/DOCX/HTML),
+Backend modules (`backend/app/services`): `gmail/` (OAuth, API, sync, Pub/Sub verify), `documents.py` (PDF/XLSX/XLS/CSV/DOCX/DOC/TXT/EML/HTML; images and scanned PDFs are transcribed by the AI model),
 `ai.py` + `llm/` (classification + extraction, provider adapters), `normalization.py`, `validation.py`, `duplicates.py`,
 `truckstop/` (`reference.py` official IDs, `mapping.py`, `client.py` real API, `mock.py` test-only), `orchestrator.py`
 (posting, retries, reconciliation), `jobs.py` (Postgres job queue), `state_machine.py` (all status changes go through it).
@@ -90,7 +90,12 @@ Implemented from the official docs (developer.truckstop.com): token endpoint `PO
 - Every extracted value must cite a source document and a verbatim `evidence` quote that is actually found in that document, otherwise the value is dropped (so it is treated as missing, never invented).
 - Conflicts between sources (email vs attachment) are never auto-resolved; the load goes to review with all candidates shown (click one to apply).
 - Updates/cancellations/rate-confirmations are classified and surfaced (activity + notification) but never silently change a Truckstop posting.
-- Scanned PDFs without a text layer need OCR (`pip install pytesseract pdf2image` + Tesseract/Poppler); otherwise the attachment is flagged and the load reviewed.
+- The classifier sees the beginning of every attachment, not only its name, so "see attached" emails are judged by the attachment.
+- Images (PNG/JPG/GIF/WEBP/BMP/TIFF, pasted screenshots included) and scanned PDFs (first 5 pages) are transcribed verbatim by the
+  active AI model (it must support image input), and the transcript is treated as the attachment's text, so the evidence rule still
+  applies. Images smaller than 120 px / 60,000 px² (logos, signatures) are skipped; at most 8 images are read per email. A provider
+  rate limit / outage retries the whole email; a model that cannot read images marks only that attachment as failed (warning).
+- When an email's plain-text part is only a stub of its HTML part (or flattens its table), the HTML is used.
 
 ## Security
 Encrypted tokens/secrets at rest (Fernet), write-only credential APIs, bcrypt passwords, revocable JWT sessions, RBAC (owner/admin/member/viewer), org-scoped queries on every table, signed OAuth state, signed Pub/Sub verification, login rate limiting + API rate limit (in-memory; put a gateway limiter in front for multi-replica), private attachment storage (local dir or S3 with SSE) served only through an authenticated endpoint, no email bodies in logs, generic 500 responses.

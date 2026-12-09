@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ...models import ConnectedEmailAccount, GmailMessage, GmailSyncState, utcnow
 from ...security import decrypt
-from ..documents import html_to_text
+from ..documents import choose_body
 from ..jobs import enqueue
 from ..rules import get_rules
 from .imap_client import ImapAuthError, ImapError, ImapMailbox, parse_rfc822, stable_ids
@@ -94,7 +94,7 @@ def _ingest_one(db, account, mb, folder, validity, uid, rules, stats, passes_fil
     if raw is None:
         return
     parsed = parse_rfc822(raw, folder, fallback)
-    body = parsed["text_plain"].strip() or html_to_text(parsed["text_html"])
+    body = choose_body(parsed["text_plain"], parsed["text_html"])
     msg = GmailMessage(org_id=account.org_id, account_id=account.id, gmail_message_id=parsed["id"],
                        gmail_thread_id=parsed["thread_id"], sender=parsed["sender"][:500], subject=parsed["subject"],
                        received_at=parsed["received_at"], label_ids=parsed["label_ids"], body_text=body, status="RECEIVED")

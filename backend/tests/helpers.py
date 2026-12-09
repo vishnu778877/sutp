@@ -9,15 +9,31 @@ from app.services.llm.providers import LLMResult
 
 
 class FakeLLM:
-    def __init__(self, classification=None, extraction=None):
+    def __init__(self, classification=None, extraction=None, transcription="", vision_error=None, review=None):
+        self.review = review or {"verdict": "approve", "problems": [], "summary": "all values match the email"}
+        self.review_prompts = []
         self.classification = classification or {"category": "NEW_LOAD", "is_freight_related": True, "confidence": 0.95}
         self.extraction = extraction or {"loads": []}
+        self.transcription, self.vision_error = transcription, vision_error
         self.calls = []
+        self.classify_prompts, self.image_calls = [], []
+
+    def read_image(self, data, mime, max_tokens=4000):
+        self.image_calls.append((mime, data))
+        if self.vision_error:
+            raise self.vision_error
+        return self.transcription
 
     def generate_json(self, system, user, schema=None, max_tokens=8000):
         self.calls.append(user)
         if "You classify inbound emails" in system:
+            self.classify_prompts.append(user)
             return LLMResult(self.classification, {}, "")
+        if "freight-load reviewer" in system:
+            self.review_prompts.append(user)
+            if isinstance(self.review, Exception):
+                raise self.review
+            return LLMResult(self.review, {}, "")
         return LLMResult(self.extraction, {}, "")
 
 
