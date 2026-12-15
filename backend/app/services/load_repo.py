@@ -128,9 +128,23 @@ def compute_fingerprint(flat: dict) -> str | None:
     if not all(parts):
         return None
     norm = "|".join(str(p).strip().lower() for p in parts)
-    norm += "|" + str(flat.get("equipment_type") or "").strip().lower()
+    norm += "|" + equipment_key(flat.get("equipment_type"))
     norm += "|" + str(flat.get("customer_load_reference") or "").strip().lower()
     return hashlib.sha256(norm.encode()).hexdigest()
+
+
+def equipment_key(text) -> str:
+    """The trailer as Truckstop understands it, so 'FLAT BED', 'Flatbed' and 'FLAT BED TRUCKS' (the AI words the same
+    list differently each hour) are one load, not three."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return ""
+    from .truckstop.mapping import map_equipment, merged_mapping
+    try:
+        eid = map_equipment(raw, merged_mapping(None))
+    except Exception:
+        eid = None
+    return f"#{eid}" if eid else raw
 
 
 def route_key(flat: dict) -> tuple | None:

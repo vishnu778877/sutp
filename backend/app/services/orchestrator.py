@@ -322,6 +322,7 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
         transition(db, load, S.VALIDATION_IN_PROGRESS, actor=actor)
     rules = get_rules(db, load.org_id)
     integ = ts_service.get_integration(db, load.org_id)
+    _apply_known_location_fixes(db, load)
     load.fingerprint = compute_fingerprint(to_flat(load))
     outcome = validate_load(db, load, rules, integ.mapping_config if integ else None,
                             post_as_user_id=integ.post_as_user_id if integ else None)
@@ -338,12 +339,8 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
         issues.extend(x for x in prev_extra if x["severity"] != "error")
 
     dup = check_duplicate(db, load, rules)
-    if dup.kind == "exact" and not load.duplicate_confirmed:
-        load.duplicate_of_id = dup.other.id
-        _save_validation(db, load, False, issues + [{"code": "duplicate", "kind": "duplicate", "severity": "error", "field": None,
-                                                     "message": dup.reason}])
-        transition(db, load, S.DUPLICATE_DETECTED, actor=actor, reason=dup.reason)
-        notify(db, load.org_id, "duplicate", "Duplicate load detected", f"{load.internal_load_id}: {dup.reason}", load_id=load.id)
+    if dup.kind in ("exact", "update") and not load.duplicate_confirmed:
+        _mark_duplicate(db, load, dup, issues, actor)
         return load
     if dup.kind == "uncertain" and not load.duplicate_confirmed:
         issues.append({"code": "possible_duplicate", "kind": "duplicate", "severity": "error", "field": None, "message": dup.reason})
@@ -364,6 +361,51 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
         notify(db, load.org_id, "review", "Load needs human review", f"{load.internal_load_id}: {issues_summary(issues)}",
                load_id=load.id, dedupe_key=f"review:{load.id}")
     return load
+
+
+def _mark_duplicate(db: Session, load: Load, dup, issues: list[dict], actor: str) -> None:
+    """The load is one already live. When the customer re-sent it with a new rate, the live load takes that rate (on
+    Truckstop too, through the update_rate job) so carriers never see a stale price."""
+    load.duplicate_of_id = dup.other.id
+    _save_validation(db, load, False, issues + [{"code": "duplicate", "kind": "duplicate", "severity": "error", "field": None,
+                                                 "message": dup.reason}])
+    transition(db, load, S.DUPLICATE_DETECTED, actor=actor, reason=dup.reason[:200])
+    if dup.kind == "update":
+        enqueue(db, "update_rate", {"load_id": str(dup.other.id), "rate": dup.new_rate, "from_load": load.internal_load_id},
+                org_id=load.org_id, dedupe_key=f"rate:{dup.other.id}:{dup.new_rate}")
+        log_activity(db, load.org_id, "rate_change_detected", "load", str(dup.other.id), dup.reason[:500],
+                     meta={"from_load": load.internal_load_id, "old_rate": dup.old_rate, "new_rate": dup.new_rate})
+    else:
+        notify(db, load.org_id, "duplicate", "Duplicate load detected", f"{load.internal_load_id}: {dup.reason}", load_id=load.id)
+
+
+def apply_rate_change(org_id, load_id, rate: float, from_load: str) -> str:
+    """The customer re-sent a live load with a new rate. Posted: update it on Truckstop. Not yet posted: change the
+    rate and re-check it. Gone (deleted, ignored): nothing to do."""
+    actor = f"system (new rate from {from_load})"
+    with session_scope() as db:
+        load = load_by_id(db, org_id, load_id)
+        if load is None:
+            return "MISSING"
+        status = load.status
+        if status not in (S.POSTED_SUCCESSFULLY,):
+            if status in (S.NEEDS_HUMAN_REVIEW, S.READY_TO_POST, S.POSTING_FAILED, S.RETRY_PENDING):
+                apply_user_edits(db, load, {"rate": rate}, actor)
+                load.fingerprint = compute_fingerprint(to_flat(load))
+                transition(db, load, S.VALIDATION_IN_PROGRESS, actor=actor, reason=f"new rate ${rate:,.2f}")
+                enqueue(db, "validate_load", {"load_id": str(load.id)}, org_id=org_id, dedupe_key=f"validate:{load.id}:rate")
+                return "REVALIDATING"
+            return status
+    try:
+        update_posted(org_id, load_id, {"rate": rate}, actor)
+        return "UPDATED"
+    except (UpdateRejected, LookupError, TruckstopError) as e:
+        with session_scope() as db:
+            load = load_by_id(db, org_id, load_id)
+            notify(db, org_id, "failed", "Rate change not sent to Truckstop",
+                   f"{load.internal_load_id}: the customer's new rate ${rate:,.2f} (from {from_load}) could not be "
+                   f"sent: {str(e)[:300]}", load_id=load.id)
+        return "FAILED"
 
 
 def _ai_review(db: Session, load: Load) -> list[dict]:
@@ -538,8 +580,14 @@ def post_load(org_id, load_id, *, retry_attempt: bool = False) -> str:
             transition(db, load, S.POSTING_FAILED, reason=f"Truckstop rejected the load (HTTP {http_status})")
             fixes = _fix_invalid_locations(db, load, err)
             if fixes:  # a misspelt town in the customer's list ("PUNXSUTAWNY"): corrected, posted again once
-                transition(db, load, S.READY_TO_POST, reason="; ".join(fixes))
-                retry_fixed = True
+                load.fingerprint = compute_fingerprint(to_flat(load))
+                dup = check_duplicate(db, load, rules)  # "Hosuton" -> "Houston" may be a load that is already live
+                if dup.kind in ("exact", "update") and not load.duplicate_confirmed:
+                    transition(db, load, S.VALIDATION_IN_PROGRESS, reason="; ".join(fixes)[:200])
+                    _mark_duplicate(db, load, dup, [], "system")
+                else:
+                    transition(db, load, S.READY_TO_POST, reason="; ".join(fixes))
+                    retry_fixed = True
             else:
                 notify(db, load.org_id, "failed", "Truckstop rejected a load", f"{internal_id}: {err}"[:500], load_id=load.id)
         elif outcome_kind in ("retry", "auth"):
@@ -588,6 +636,31 @@ def _fix_invalid_locations(db, load, err: str | None) -> list[str]:
         log_activity(db, load.org_id, "location_corrected", "load", str(load.id),
                      f"{load.internal_load_id}: " + "; ".join(fixes), meta={"fixes": fixes})
     return fixes
+
+
+def _apply_known_location_fixes(db, load) -> None:
+    """A spelling Truckstop already rejected once for this company ('Hosuton, TX' -> 'Houston') is corrected before the
+    duplicate check and the post, so the re-sent list matches the load that is already live."""
+    flat, meta = to_flat(load), field_meta(db, load)
+    for pre in ("pickup", "delivery"):
+        key, cur, st = f"{pre}_city", flat.get(f"{pre}_city"), flat.get(f"{pre}_state")
+        if not cur or not st or (meta.get(key) or {}).get("source") in ("location_fix",) \
+                or str((meta.get(key) or {}).get("source") or "").startswith("user_edit"):
+            continue
+        prev = db.scalar(select(LoadFieldSource).join(Load, Load.id == LoadFieldSource.load_id)
+                         .where(Load.org_id == load.org_id, LoadFieldSource.source == "location_fix",
+                                LoadFieldSource.field_key.in_(("pickup_city", "delivery_city")),
+                                LoadFieldSource.evidence.ilike(f"%recognise '{cur}, {st}'%"))
+                         .order_by(LoadFieldSource.updated_at.desc()).limit(1))
+        if prev is None or not prev.value or str(prev.value).strip().lower() == cur.strip().lower():
+            continue
+        new = str(prev.value)
+        apply_flat(db, load, {key: new})
+        set_field_source(db, load, key, value=new, source="location_fix", confidence=0.9,
+                         evidence=f"Truckstop does not recognise '{cur}, {st}' as written in the email; posted as '{new}' "
+                                  f"(corrected before on another load)")
+        log_activity(db, load.org_id, "location_corrected", "load", str(load.id),
+                     f"{load.internal_load_id}: {pre} city '{cur}' -> '{new}' (known spelling fix)")
 
 
 def _schedule_retry(db, load, rules, att, reason: str) -> None:

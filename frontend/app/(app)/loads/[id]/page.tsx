@@ -251,7 +251,7 @@ export default function LoadDetailPage() {
       <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="flex flex-wrap items-center gap-3 text-xl font-semibold text-slate-900">{l.internal_load_id} <StatusBadge status={l.status} /></h1>
-          <p className="mt-1 text-sm text-slate-600">{l.origin || "?"} → {l.destination || "?"} · Received {fmtDateTime(l.received_at)}{l.truckstop_load_id && <> · Truckstop ID <strong>{l.truckstop_load_id}</strong></>}</p>
+          <p className="mt-1 text-sm text-slate-600">{l.origin || "?"} → {l.destination || "?"} · Received {fmtDateTime(l.received_at)}{l.truckstop_load_id && <> · Truckstop # <strong className="font-mono">{l.truckstop_number}</strong></>}{l.customer_reference && <> · Customer ref <strong>{l.customer_reference}</strong></>}</p>
         </div>
         {canWrite && (
           <div className="flex flex-wrap gap-2">
@@ -373,6 +373,7 @@ export default function LoadDetailPage() {
 
           <Card title="Truckstop">
             <div className="space-y-2 text-sm">
+              <div className="flex justify-between"><span className="text-slate-600">Load # (carriers see)</span><span className="font-mono">{l.truckstop_number ?? "—"}</span></div>
               <div className="flex justify-between"><span className="text-slate-600">Load ID</span><span>{ts.truckstop_load_id ?? "—"}</span></div>
               <div className="flex justify-between"><span className="text-slate-600">State</span><span>{ts.state ?? "—"}</span></div>
               <div className="flex justify-between"><span className="text-slate-600">Posted at</span><span>{fmtDateTime(ts.posted_at)}</span></div>

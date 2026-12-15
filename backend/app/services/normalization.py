@@ -280,7 +280,11 @@ def norm_rate_type(v):
     if not s:
         return None
     s = s.lower()
-    if "flat" in s or "all" in s or "total" in s:
+    if "mile" in s or "/mi" in s or "rpm" in s:
+        return "per_mile"
+    # one price for the whole truck, however the customer's system words it ("Truckload based", "Bid", "Line Haul")
+    if any(w in s for w in ("flat", "all", "total", "truckload", "per load", "load based", "line haul", "linehaul",
+                            "bid", "spot", "contract", "lump", "ftl", "fixed")):
         return "flat"
     if "mile" in s or "/mi" in s or "per mile" in s:
         return "per_mile"

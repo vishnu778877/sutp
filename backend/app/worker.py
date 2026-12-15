@@ -66,6 +66,12 @@ def handle_job(db, job) -> None:
         load = db.get(Load, p["load_id"])
         if load and load.status == "READY_TO_POST":
             jobs.enqueue(db, "post_load", {"load_id": p["load_id"]}, org_id=load.org_id, dedupe_key=f"post:{load.id}")
+    elif t == "update_rate":
+        db.commit()
+        from .models import Load
+        load = db.get(Load, p["load_id"])
+        if load:
+            orch.apply_rate_change(load.org_id, load.id, float(p["rate"]), p.get("from_load") or "a later email")
     elif t == "post_load":
         db.commit()
         from .models import Load

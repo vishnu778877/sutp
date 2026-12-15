@@ -1,4 +1,5 @@
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -16,6 +17,7 @@ from ..services.load_repo import field_meta, load_by_id, to_flat
 from ..services.rules import get_rules
 from ..services.truckstop import service as ts_service
 from ..services.truckstop.client import TruckstopError
+from ..services.truckstop.mapping import truckstop_load_number
 from .deps import Ctx, current_ctx, member_ctx
 
 router = APIRouter(tags=["loads"])
@@ -35,15 +37,27 @@ def _place(s):
     return f"{s.city}, {s.state}" if s.state else s.city
 
 
+def _posted_rate(payload: dict | None) -> float | None:
+    ra = (payload or {}).get("rateAttributes") or {}
+    amt = (ra.get("postedAllInRate") or {}).get("amount")
+    return float(amt) if amt is not None else None
+
+
 def list_item(l: Load, posted: dict, issue_counts: dict) -> dict:
     p, d = _pickup(l), _delivery(l)
     rate = l.rate.all_in_rate if l.rate and l.rate.all_in_rate is not None else (l.rate.offered_rate if l.rate else None)
+    row = posted.get(l.id)
     return {"id": str(l.id), "internal_load_id": l.internal_load_id,
             "email_subject": l.message.subject if l.message else None, "sender": l.message.sender if l.message else None,
             "origin": _place(p), "destination": _place(d), "pickup_date": p.stop_date if p else None,
             "equipment": l.equipment_type, "weight": float(l.dimensions.weight_lbs) if l.dimensions and l.dimensions.weight_lbs is not None else None,
             "rate": float(rate) if rate is not None else None, "extraction_status": l.extraction_status, "status": l.status,
-            "truckstop_load_id": posted.get(l.id),
+            "customer_rate": float(rate) if rate is not None else None,
+            "posted_rate": _posted_rate(row.payload) if row is not None else None,
+            "customer_reference": l.customer_load_reference,
+            "truckstop_number": ((row.payload or {}).get("loadNumber") if row is not None else None)
+                                or truckstop_load_number(l.org_id, l.internal_load_id),
+            "truckstop_load_id": row.truckstop_load_id if row is not None else None,
             "received_at": (l.message.received_at if l.message else l.created_at), "issue_count": issue_counts.get(l.id, 0)}
 
 
@@ -51,7 +65,7 @@ def items_for(db: Session, loads: list[Load]) -> list[dict]:
     if not loads:
         return []
     ids = [l.id for l in loads]
-    posted = {r.load_id: r.truckstop_load_id for r in db.scalars(
+    posted = {r.load_id: r for r in db.scalars(
         select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id.in_(ids), TruckstopPostedLoad.deleted_at.is_(None)))}
     counts = {}
     for l in loads:
@@ -89,11 +103,18 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
     sts = [x for x in statuses.split(",") if x]
     if sts:
         stmt = stmt.where(Load.status.in_(sts))
+    q = q.strip()
     if q:
         like = f"%{q}%"
-        stmt = stmt.where(or_(Load.internal_load_id.ilike(like), GmailMessage.subject.ilike(like), GmailMessage.sender.ilike(like),
-                              Load.customer_load_reference.ilike(like), P.city.ilike(like), D.city.ilike(like),
-                              Load.id.in_(select(TruckstopPostedLoad.load_id).where(TruckstopPostedLoad.truckstop_load_id.ilike(like)))))
+        conds = [Load.internal_load_id.ilike(like), GmailMessage.subject.ilike(like), GmailMessage.sender.ilike(like),
+                 Load.customer_load_reference.ilike(like), P.city.ilike(like), D.city.ilike(like),
+                 Load.id.in_(select(TruckstopPostedLoad.load_id).where(or_(
+                     TruckstopPostedLoad.truckstop_load_id.ilike(like),
+                     TruckstopPostedLoad.payload["loadNumber"].astext.ilike(like))))]
+        own = internal_id_from_search(q)  # what carriers read on Truckstop: "B4B4-LD-000984", "LD984", "984"
+        if own:
+            conds.append(Load.internal_load_id == own)
+        stmt = stmt.where(or_(*conds))
     recv = func.coalesce(GmailMessage.received_at, Load.created_at)
     try:
         if date_from:
@@ -114,6 +135,12 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
     stmt = stmt.order_by(col.asc() if order == "asc" else col.desc(), Load.id).offset((page - 1) * page_size).limit(page_size)
     loads = list(db.scalars(stmt).unique())
     return {"items": items_for(db, loads), "total": total, "page": page, "page_size": page_size}
+
+
+def internal_id_from_search(q: str) -> str | None:
+    """'B4B4-LD-000984' / 'LD-984' / 'ld984' -> 'LD-000984' (the Truckstop load number is our id with a short prefix)."""
+    m = re.fullmatch(r"(?:[0-9A-Fa-f]{4}\s*-\s*)?LD\s*-?\s*0*(\d{1,9})", q.strip(), re.I)
+    return f"LD-{int(m.group(1)):06d}" if m else None
 
 
 def allowed_actions(db, ctx: Ctx, l: Load) -> list[str]:

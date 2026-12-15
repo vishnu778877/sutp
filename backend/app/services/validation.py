@@ -26,6 +26,13 @@ class ValidationOutcome:
         return [i for i in self.issues if i["severity"] == "error"]
 
 
+# Fields that never change what carriers are offered: a disagreement in them is shown, it does not hold the load.
+INFO_ONLY_FIELDS = {"rate_type", "rate_notes", "special_instructions", "load_notes", "equipment_requirements",
+                    "pallet_count", "piece_count", "pickup_contact_name", "pickup_contact_phone", "pickup_reference",
+                    "delivery_contact_name", "delivery_contact_phone", "delivery_reference", "pickup_company",
+                    "delivery_company"}
+
+
 def _issue(code, kind, field_key, msg, severity="error"):
     return {"code": code, "kind": kind, "severity": severity, "field": field_key, "message": msg}
 
@@ -71,7 +78,8 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
     for k, m in meta.items():
         if m.get("conflict"):
             vals = ", ".join(f"{c['value']} ({c.get('source')})" for c in m.get("candidates", []))
-            iss.append(_issue("conflict", "conflict", k, f"{label(k)} has conflicting values: {vals}. Pick the correct one."))
+            iss.append(_issue("conflict", "conflict", k, f"{label(k)} has conflicting values: {vals}. Pick the correct one.",
+                              "warning" if k in INFO_ONLY_FIELDS and k not in rules.get("required_fields", []) else "error"))
 
     # A. mandatory + B. invalid-vs-missing
     for k in required:

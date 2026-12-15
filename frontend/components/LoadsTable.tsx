@@ -61,6 +61,9 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
 
   const columns: Column<LoadListItem>[] = [
     { key: "id", header: "Internal Load ID", sortKey: "internal_load_id", render: (r) => <Link href={`/loads/${r.id}`} className="font-medium text-brand-700 hover:underline">{r.internal_load_id}</Link> },
+    { key: "tsnum", header: "Truckstop #", render: (r) => r.truckstop_load_id
+      ? <span className="whitespace-nowrap font-mono text-xs" title="The load number carriers see on Truckstop">{r.truckstop_number}</span> : "—" },
+    { key: "ref", header: "Customer Ref", render: (r) => <span className="block max-w-[9rem] truncate" title={r.customer_reference ?? ""}>{r.customer_reference || "—"}</span> },
     { key: "subject", header: "Email Subject", render: (r) => <span className="block max-w-[16rem] truncate" title={r.email_subject ?? ""}>{r.email_subject || "—"}</span> },
     { key: "sender", header: "Sender", render: (r) => <span className="block max-w-[12rem] truncate" title={r.sender ?? ""}>{r.sender || "—"}</span> },
     { key: "origin", header: "Origin", render: (r) => r.origin || "—" },
@@ -68,13 +71,14 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
     { key: "pickup", header: "Pickup Date", sortKey: "pickup_date", render: (r) => fmtDate(r.pickup_date) },
     { key: "equip", header: "Equipment", render: (r) => r.equipment || "—" },
     { key: "weight", header: "Weight", render: (r) => fmtNum(r.weight) },
-    { key: "rate", header: "Rate", render: (r) => fmtMoney(r.rate) },
+    { key: "rate", header: "Customer Rate", render: (r) => fmtMoney(r.customer_rate ?? r.rate) },
+    { key: "prate", header: "Posted Rate", render: (r) => r.posted_rate != null
+      ? <span className="font-medium text-emerald-700" title="The rate carriers see on Truckstop">{fmtMoney(r.posted_rate)}</span> : "—" },
     { key: "ext", header: "Extraction", render: (r) => <StatusBadge status={r.extraction_status} /> },
     { key: "status", header: "Posting Status", sortKey: "status", render: (r) => (
       <span className="inline-flex items-center gap-1.5"><StatusBadge status={r.status} />
         {r.issue_count > 0 && <Badge tone="amber" title={`${r.issue_count} issue(s)`}>{r.issue_count}</Badge>}</span>
     ) },
-    { key: "ts", header: "Truckstop Load ID", render: (r) => r.truckstop_load_id || "—" },
     { key: "recv", header: "Received", sortKey: "received_at", render: (r) => <span className="whitespace-nowrap">{fmtDateTime(r.received_at)}</span> },
     { key: "act", header: "Actions", render: (r) => <Link href={`/loads/${r.id}`}><Button size="sm" variant="secondary" tabIndex={-1}>View</Button></Link> },
   ];
@@ -85,7 +89,7 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
         <div className="flex flex-wrap gap-3">
           <div className="relative min-w-[14rem] flex-1">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" aria-hidden />
-            <Input aria-label="Search loads" className="pl-9" placeholder="Search ID, subject, sender, location…" value={q} onChange={(e) => reset(() => setQ(e.target.value))} />
+            <Input aria-label="Search loads" className="pl-9" placeholder="Search load #, Truckstop #, customer ref, city, sender…" value={q} onChange={(e) => reset(() => setQ(e.target.value))} />
           </div>
           <Select aria-label="Status" className="w-52" value={status} onChange={(e) => reset(() => setStatus(e.target.value))}>
             <option value="">{presetStatuses ? "All in this view" : "All statuses"}</option>
