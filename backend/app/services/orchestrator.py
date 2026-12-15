@@ -534,17 +534,19 @@ def _schedule_retry(db, load, rules, att, reason: str) -> None:
 
 def _record_posted(db, load, ts_id: str, payload: dict, response: dict, *, reconciled: bool) -> None:
     state = (response.get("loadState") or {}).get("loadStateDescription") if isinstance(response, dict) else None
+    integ = ts_service.get_integration(db, load.org_id)
+    env = integ.environment if integ else None
     existing = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == load.id))
     if existing is not None and existing.deleted_at is not None:
         # re-posted after "delete from Truckstop": point the record at the new posting (load_id is unique per load)
         existing.truckstop_load_id, existing.state, existing.payload, existing.response = str(ts_id), state, payload, response
-        existing.reconciled, existing.deleted_at = reconciled, None
+        existing.reconciled, existing.deleted_at, existing.environment = reconciled, None, env
         db.flush()
     elif existing is None:
         try:
             with db.begin_nested():
                 db.add(TruckstopPostedLoad(org_id=load.org_id, load_id=load.id, truckstop_load_id=str(ts_id), state=state,
-                                           payload=payload, response=response, reconciled=reconciled))
+                                           payload=payload, response=response, reconciled=reconciled, environment=env))
                 db.flush()
         except IntegrityError:
             pass  # recorded concurrently (unique load_id) - never double count
@@ -689,6 +691,19 @@ def _with_stop_ids(payload: dict, current: dict | None) -> dict:
     return body
 
 
+ENV_LABEL = {"integration": "Truckstop staging (test)", "production": "Truckstop production", "mock": "the mock Truckstop"}
+
+
+def _same_environment(db, org_id, posted) -> None:
+    """A posting can only be changed in the Truckstop environment it was made in: after switching from staging to
+    production, a staging load id means nothing to production (and the other way round)."""
+    integ = ts_service.get_integration(db, org_id)
+    now_env = integ.environment if integ else None
+    if posted.environment and now_env and posted.environment != now_env:
+        raise LookupError(f"This load was posted on {ENV_LABEL.get(posted.environment, posted.environment)}, not on "
+                          f"{ENV_LABEL.get(now_env, now_env)}, so it cannot be changed or deleted from here.")
+
+
 def update_posted(org_id, load_id, fields: dict, actor: str) -> None:
     """Edit a load that is live on Truckstop and send the change (PUT, full load). The edit is saved only when Truckstop
     accepts it; an invalid edit or a rejected update leaves both our copy and the posting unchanged."""
@@ -700,6 +715,7 @@ def update_posted(org_id, load_id, fields: dict, actor: str) -> None:
                                                              TruckstopPostedLoad.deleted_at.is_(None)))
         if load.status != S.POSTED_SUCCESSFULLY or posted is None:
             raise LookupError("load is not posted on Truckstop")
+        _same_environment(db, org_id, posted)
         apply_user_edits(db, load, fields, actor)
         db.flush()
         integ = ts_service.get_integration(db, org_id)
@@ -748,6 +764,7 @@ def delete_posted(org_id, load_id, reason: str, comment: str, actor: str) -> Non
                                                              TruckstopPostedLoad.deleted_at.is_(None)))
         if posted is None:
             raise LookupError("load is not posted on Truckstop")
+        _same_environment(db, org_id, posted)
         client = ts_service.get_client(db, org_id)
         guid = posted.truckstop_load_id
     client.delete_load(guid, reason, comment)
@@ -767,4 +784,5 @@ def posted_guid(db, org_id, load_id) -> str:
                                                     TruckstopPostedLoad.deleted_at.is_(None)))
     if p is None:
         raise LookupError("load is not posted on Truckstop")
+    _same_environment(db, org_id, p)
     return p.truckstop_load_id

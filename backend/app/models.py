@@ -293,6 +293,9 @@ class TruckstopPostedLoad(Base, TimestampMixin):
     # one posted record per load: DB-level guard against double posting
     load_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("loads.id", ondelete="CASCADE"), unique=True)
     truckstop_load_id: Mapped[str] = mapped_column(String(64))
+    # Truckstop environment the posting lives in (integration = staging/test, production = real carriers). A posting
+    # is only edited or deleted through the environment it was made in.
+    environment: Mapped[str | None] = mapped_column(String(20), nullable=True)
     state: Mapped[str | None] = mapped_column(String(40), nullable=True)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict)
     response: Mapped[dict] = mapped_column(JSONB, default=dict)

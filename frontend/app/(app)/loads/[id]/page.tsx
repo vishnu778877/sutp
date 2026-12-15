@@ -376,6 +376,7 @@ export default function LoadDetailPage() {
               <div className="flex justify-between"><span className="text-slate-600">Load ID</span><span>{ts.truckstop_load_id ?? "—"}</span></div>
               <div className="flex justify-between"><span className="text-slate-600">State</span><span>{ts.state ?? "—"}</span></div>
               <div className="flex justify-between"><span className="text-slate-600">Posted at</span><span>{fmtDateTime(ts.posted_at)}</span></div>
+              {ts.environment && <div className="flex justify-between"><span className="text-slate-600">Posted to</span><span>{ts.environment === "production" ? <Badge tone="green">Production (live)</Badge> : ts.environment === "integration" ? <Badge tone="gray">Staging (test only)</Badge> : <Badge tone="gray">{ts.environment}</Badge>}</span></div>}
               <JsonViewer title="request payload" value={ts.payload} />
               <JsonViewer title="response" value={ts.response} />
             </div>

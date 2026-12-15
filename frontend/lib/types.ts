@@ -71,7 +71,7 @@ export interface LoadDetail {
   posting_attempts: PostingAttempt[];
   truckstop: {
     truckstop_load_id: string | null; state: string | null; payload: Record<string, unknown> | null;
-    response: Record<string, unknown> | null; posted_at: string | null;
+    response: Record<string, unknown> | null; posted_at: string | null; environment: string | null;
   };
   activity: ActivityLog[];
   allowed_actions: LoadAction[];
