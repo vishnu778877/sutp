@@ -3,6 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ..fields import DEFAULT_REQUIRED
 from ..models import AutomationRule
+from ..policy.defaults import POLICY_DEFAULTS
 
 DEFAULT_RULES = {
     "gmail_monitoring_enabled": True,
@@ -22,6 +23,9 @@ DEFAULT_RULES = {
     "duplicate_detection": {"enabled": True,
                             "strict_match_fields": ["customer_load_reference", "origin", "destination", "pickup_date", "equipment_type"]},
     "max_post_retries": 5,
+    # pause/resume email processing (services/pause.py): edited through /api/processing, not /api/rules
+    "processing": {"paused": False, "paused_at": None, "paused_by": None, "resume_from": None},
+    "policy": POLICY_DEFAULTS,  # Posting Policy module (app/policy): edited through /api/policy, not /api/rules
     "notify_in_app": {"posted": True, "review": True, "failed": True, "integration": True, "duplicate": True},
     "notify_email": {"enabled": False, "recipients": []},
 }

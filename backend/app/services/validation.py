@@ -34,6 +34,29 @@ def label(key: str) -> str:
     return FIELD_BY_KEY[key].label if key in FIELD_BY_KEY else key
 
 
+def policy_matches(load, flat: dict, rules: dict, mapping_cfg: dict | None) -> list[dict] | None:
+    """Deterministic Posting Policy rules matching this load, in order (None when the policy is off)."""
+    from ..policy import engine
+    from ..policy.settings import from_rules
+    from .truckstop.mapping import merged_mapping
+    policy = from_rules(rules)
+    if not policy.get("enabled"):
+        return None
+    return engine.matched_rules(policy.get("rules") or [], engine.load_context(load, flat), merged_mapping(mapping_cfg))
+
+
+def public_payload(load, flat: dict, payload: dict, matched: list[dict] | None) -> tuple[dict, list[str]]:
+    """The carrier-facing version of a payload under the organization's Posting Policy."""
+    from ..policy.customers import private_terms
+    from ..policy.public import to_public
+    if matched is None:
+        return payload, []
+    profile = load.customer_profile
+    sender = load.message.sender if load.message is not None else None
+    return to_public(payload, flat, matched, terms=private_terms(profile, sender, flat),
+                     carrier_notes=profile.carrier_notes if profile is not None else None)
+
+
 def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_user_id: str | None = None,
                   today: date | None = None) -> ValidationOutcome:
     out = ValidationOutcome()
@@ -133,6 +156,12 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
                                         mapping_cfg=mapping_cfg,
                                         post_as_user_id=post_as_user_id)
     iss.extend(map_issues)
+    matched = policy_matches(load, flat, rules, mapping_cfg)  # Posting Policy (None when switched off)
+    if matched:
+        from ..policy.engine import controls
+        iss.extend(controls(matched, {"block"}))  # 'block' holds the load even after a person approves it
+    if payload is not None:  # Posting Policy step 2: what carriers see
+        payload, _changes = public_payload(load, flat, payload, matched)
     if payload is not None and not out.errors:
         schema_issues = validate_payload(payload)
         iss.extend(schema_issues)

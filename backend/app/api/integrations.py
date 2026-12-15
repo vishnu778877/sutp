@@ -1,4 +1,5 @@
 """Gmail, Truckstop, LLM-provider and rules endpoints."""
+import logging
 import secrets
 from urllib.parse import quote
 import jwt
@@ -26,6 +27,8 @@ from ..services.truckstop.mapping import merged_mapping
 from ..services.truckstop.reference import COMMODITIES, EQUIPMENT_OPTIONS, EQUIPMENT_TYPES
 from ..security import decrypt
 from .deps import Ctx, admin_ctx, current_ctx, member_ctx
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -158,13 +161,32 @@ def _same_secret(a, b) -> bool:
     return bool(a) and secrets.compare_digest(str(a).encode(), str(b).encode())
 
 
+GOOGLE_ERRORS = {
+    "access_denied": "Google refused the sign-in: either Cancel was pressed, or this Google account is not allowed to use "
+                     "the app yet (while the app's Google consent screen is in Testing, only its listed test users can sign in).",
+    "admin_policy_enforced": "Your Google Workspace administrator blocks this app. Ask them to allow it in the Admin console.",
+    "org_internal": "This app only accepts Google accounts from its own organization.",
+}
+
+
 def _login_callback(request: Request, db: Session, code: str | None, state: dict | None, error: str | None):
     """'Continue with Google' lands here too (same registered redirect URI). Success hands the session token to the
     frontend in the URL fragment, which browsers never send to servers or put in logs."""
     login = get_settings().frontend_url.rstrip("/") + "/login"
     bind = request.cookies.get(BIND_COOKIE) or ""
-    if error or not code or state is None or not _same_secret(bind, state.get("bind", "")):
-        resp = RedirectResponse(f"{login}?error={quote(error or 'Google sign-in was cancelled or expired. Please try again.')}")
+
+    def fail(msg: str, why: str):
+        log.warning("Google sign-in failed: %s", why)
+        return RedirectResponse(f"{login}?error={quote(msg[:300])}")
+
+    if error:
+        resp = fail(GOOGLE_ERRORS.get(error, f"Google sign-in failed ({error})."), f"Google returned error={error}")
+    elif not code or state is None:
+        resp = fail("Google sign-in was cancelled or expired. Please try again.", "no code/state in callback")
+    elif not _same_secret(bind, state.get("bind", "")):
+        resp = fail("Google sign-in must start and finish on the same web address. Open "
+                    f"{get_settings().frontend_url.rstrip('/')} and click Continue with Google again.",
+                    "bind cookie missing or different (sign-in started on another address or browser)")
     else:
         try:
             tok = gclient.exchange_code(code, creds=env_creds())
@@ -173,7 +195,7 @@ def _login_callback(request: Request, db: Session, code: str | None, state: dict
         except Exception as e:
             db.rollback()
             msg = str(e) if isinstance(e, LoginError) else "Google sign-in failed. Please try again."
-            resp = RedirectResponse(f"{login}?error={quote(msg[:200])}")
+            resp = fail(msg, f"{type(e).__name__}: {str(e)[:300]}")
     resp.delete_cookie(BIND_COOKIE, path="/api")
     return resp
 
@@ -517,6 +539,7 @@ def rules_get(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
 def rules_put(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     from ..services.rules import DEFAULT_RULES
     from ..fields import FIELD_KEYS
+    body = {k: v for k, v in body.items() if k not in ("policy", "processing")}  # saved only via /api/policy, /api/processing
     bad = set(body) - set(DEFAULT_RULES)
     if bad:
         raise HTTPException(422, f"unknown rule keys: {sorted(bad)}")

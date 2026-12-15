@@ -4,13 +4,14 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity, AlertOctagon, Bell, CheckCircle2, ChevronDown, Eye, LayoutDashboard, LogOut, Loader,
-  Mail, Menu, Package, Settings, SlidersHorizontal, Truck, X,
+  Mail, Menu, Package, Settings, ShieldCheck, SlidersHorizontal, Truck, Users, X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
 import type { NotificationItem } from "@/lib/types";
 import { cx, Spinner } from "@/components/ui";
 import { timeAgo } from "@/lib/format";
+import { PausedBanner } from "@/components/EmailProcessing";
 
 const nav = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -21,6 +22,8 @@ const nav = [
   { href: "/failed", label: "Posting Failed", icon: AlertOctagon },
   { href: "/email-integration", label: "Email Integration", icon: Mail },
   { href: "/truckstop-integration", label: "Truckstop Integration", icon: Truck },
+  { href: "/customers", label: "Customers", icon: Users },
+  { href: "/posting-policy", label: "Posting Policy", icon: ShieldCheck },
   { href: "/automation-rules", label: "Automation Rules", icon: SlidersHorizontal },
   { href: "/activity", label: "Activity Logs", icon: Activity },
   { href: "/settings", label: "Settings", icon: Settings },
@@ -199,6 +202,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <div className="hidden lg:block" />
           <div className="flex items-center gap-1"><NotificationBell /><UserMenu /></div>
         </header>
+        <PausedBanner />
         <main className="mx-auto max-w-[1400px] px-3 py-5 sm:px-6">{children}</main>
       </div>
     </div>

@@ -128,3 +128,48 @@ export interface OAuthConfig {
   configured: boolean; source: "ui" | "env" | null; client_id: string | null; client_secret_masked: string | null;
   redirect_uri: string; suggested_redirect_uri: string; custom_redirect_uri: boolean; reconnect_required?: boolean;
 }
+
+// ---- Posting Policy module (backend/app/policy): an ordered list of rules, run top to bottom
+export interface PolicyCondition { field: string; op: string; value?: string | number | string[] | null }
+export interface PolicyAction {
+  type: "rate" | "rate_round" | "fill" | "public" | "note" | "review" | "warning" | "block";
+  op?: string | null; value?: number | string | null; mode?: string | null; to?: number | null;
+  field?: string | null; item?: string | null; show?: boolean | null; text?: string | null;
+}
+export interface PolicyRule {
+  id: string; name: string; enabled: boolean; customer_ids: string[]; conditions: PolicyCondition[];
+  ai_condition: string | null; actions: PolicyAction[]; stop: boolean; summary?: string;
+}
+export interface PostingPolicy { enabled: boolean; rules: PolicyRule[] }
+export interface PolicyCatalog {
+  condition_fields: Record<string, string>; ops: Record<string, string>; no_value_ops: string[];
+  action_types: Record<string, string>; rate_ops: Record<string, string>; round_modes: Record<string, string>;
+  public_items: Record<string, string>; date_tokens: Record<string, string>; fill_fields: Record<string, string>;
+}
+export interface RuleBuild { rule: PolicyRule; summary: string; explanation: string; ambiguities: string[] }
+export interface RuleTestRow {
+  load_id: string; internal_load_id: string; matches: boolean; rate_before: number | null; rate_after: number | null;
+  changes_after: string[]; controls: string[]; would_fill: { field: string; value: unknown; rule: string }[];
+  ai?: { checked: boolean; is_true?: boolean; explanation: string };
+}
+export interface RuleTest { summary: string; results: RuleTestRow[] }
+export interface CustomerProfile {
+  id: string; name: string; is_active: boolean;
+  sender_emails: string[]; email_domains: string[]; aliases: string[];
+  default_equipment_type: string | null; default_equipment_requirements: string | null; default_commodity: string | null;
+  default_weight_lbs: number | null; same_day_pickup: boolean; pickup_cutoff: string | null;
+  operational_instructions: string | null; carrier_notes: string | null;
+  updated_by: string | null; updated_at: string | null; created_at: string | null; load_count?: number; rules?: string[];
+}
+export interface LoadPolicyView {
+  enabled: boolean;
+  customer: { id: string; name: string; operational_instructions: string | null } | null;
+  filled_by_policy: { field: string; value: unknown; source: string; why: string | null }[];
+  matched: { id: string; name: string }[];
+  would_fill: { field: string; value: unknown; rule: string }[];
+  customer_rate: number | null; carrier_rate: number | null; rate_steps: string[];
+  changes: string[]; controls: Issue[]; ai_rules: { id: string; name: string; ai_condition: string }[];
+  internal_payload: Record<string, unknown> | null; public_payload: Record<string, unknown> | null;
+}export interface ProcessingState {
+  paused: boolean; paused_at: string | null; paused_by: string | null; resume_from: string | null; waiting_emails: number;
+}

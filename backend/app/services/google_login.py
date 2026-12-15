@@ -30,7 +30,8 @@ def complete_login(db: Session, tok: dict, user_agent: str = "") -> str:
     user = db.scalar(select(User).where(User.email == email))
     if user is None:
         if not get_settings().allow_signup and db.scalar(select(User.id).limit(1)):
-            raise LoginError("Sign-up is disabled; ask an administrator for an account.")
+            raise LoginError(f"{email} has no account here and sign-up is disabled. Sign in with an existing account, "
+                             "or ask an administrator to add this email.")
         if db.scalar(select(User.id).limit(1)) is not None and not email_domain_allowed(email):
             raise LoginError("Your email domain is not approved to create an account; ask an administrator.")
         name = (claims.get("name") or "").strip()

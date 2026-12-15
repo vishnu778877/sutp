@@ -19,6 +19,10 @@ log = logging.getLogger("worker")
 
 def handle_job(db, job) -> None:
     t, p = job.job_type, job.payload
+    if t in ("process_message", "validate_load") and job.org_id is not None:
+        from .services.pause import is_paused
+        if is_paused(db, job.org_id):  # email processing paused: wait without calling the AI or using an attempt
+            raise orch.JobDeferred(600, "email processing is paused")
     if t == "sync_account":
         acct = db.get(ConnectedEmailAccount, p["account_id"])
         if acct is None or acct.status not in ("CONNECTED", "ERROR"):

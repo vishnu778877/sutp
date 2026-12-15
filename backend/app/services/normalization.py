@@ -241,6 +241,21 @@ def norm_time(v):
     return f"{h:02d}:{mi:02d}"
 
 
+def afternoon_end(early: str | None, late: str | None, late_raw: str | None) -> str | None:
+    """Business hours written without AM/PM ('8-4', '6:30 - 4:30') end in the afternoon. When the end time is earlier
+    than the start, has no explicit AM, and adding 12 hours makes a sensible window, return the PM end time
+    ('04:00' -> '16:00'); otherwise None (leave it for a person)."""
+    if not early or not late or late >= early:
+        return None
+    if re.search(r"\d\s*a\.?m?\b|\d\s*a\b", (late_raw or "").lower()):
+        return None
+    h, m = int(late[:2]), late[3:]
+    if not 1 <= h <= 11:
+        return None
+    pm = f"{h + 12:02d}:{m}"
+    return pm if pm > early else None
+
+
 def norm_currency(v):
     s = _s(v)
     if not s:

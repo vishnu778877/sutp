@@ -29,7 +29,7 @@ def sync_imap_account(db: Session, account: ConnectedEmailAccount, mailbox: Imap
         state = GmailSyncState(org_id=account.org_id, account_id=account.id)
         db.add(state)
         db.flush()
-    if not rules.get("gmail_monitoring_enabled", True):
+    if not rules.get("gmail_monitoring_enabled", True) or (rules.get("processing") or {}).get("paused"):
         state.next_sync_at = utcnow() + timedelta(seconds=sync_frequency(account))
         return stats
 
@@ -41,6 +41,10 @@ def sync_imap_account(db: Session, account: ConnectedEmailAccount, mailbox: Imap
             pass
     if since is None:
         since = utcnow() - timedelta(days=2)  # first run without a start date: don't ingest the whole history
+    from ..pause import resume_floor
+    floor = resume_floor(rules)  # resumed from a chosen time: earlier mail is skipped (passes_filters checks the exact time)
+    if floor and floor > since:
+        since = floor
     folders = rules.get("label_filters") or ["INBOX"]
     imap_state = dict((account.config or {}).get("imap_state") or {})
     mb = mailbox or open_mailbox(account)

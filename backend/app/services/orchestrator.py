@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..fields import FIELD_KEYS, LoadStatus as S
-from ..models import (GmailAttachment, GmailMessage, Load, LoadExtractionResult, LoadValidationResult,
+from ..models import (GmailAttachment, GmailMessage, Load, LoadExtractionResult, LoadFieldSource, LoadValidationResult,
                       TruckstopIntegration, TruckstopPostedLoad, TruckstopPostingAttempt, utcnow)
 from ..state_machine import transition
 from ..timeutil import business_date, business_today
@@ -27,12 +27,13 @@ from .llm.factory import NoLLMConfigured, active_llm, classifier_llm, reviewer_l
 from . import reviewer, screening
 from .llm.providers import LLMError
 from .load_repo import (apply_flat, compute_fingerprint, field_meta, load_by_id, new_load, set_field_source, to_flat)
-from .normalization import resolve_candidates
+from .normalization import afternoon_end, resolve_candidates
 from .rules import get_rules
 from .truckstop import service as ts_service
 from .truckstop.mapping import truckstop_load_number
 from .truckstop.client import (TruckstopAuthError, TruckstopRejected, TruckstopRetryable, TruckstopUncertain, TruckstopError)
 from .validation import validate_load
+from ..policy import ai as policy_ai, engine as policy_engine, enrich as policy_enrich, settings as policy_settings
 
 log = logging.getLogger(__name__)
 RETRY_DELAYS = [60, 300, 900, 1800, 3600]
@@ -234,7 +235,7 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
     load = new_load(db, msg.org_id, msg.id, idx)
     transition(db, load, S.PROCESSING)
     ref = business_date(msg.received_at)  # "pickup 3/5" is read relative to the business-local date the email arrived
-    flat, notes = {}, []
+    flat, notes, raw_of = {}, [], {}
     for key in FIELD_KEYS:
         cands = [c.model_dump() for c in ld.fields.get(key, [])]
         if key == "customer_load_reference":  # a carrier's "MC 1238363" is not the customer's load number
@@ -243,17 +244,29 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
         if not cands:
             continue
         flat[key] = r["value"]
+        raw_of[key] = " ".join(str(c.get("value") or "") for c in cands)
         cand_list = r["candidates"]
         set_field_source(db, load, key, value=r["value"], source=r["source"], confidence=r["confidence"],
                          evidence=r["evidence"], conflict=r["conflict"], candidates=cand_list)
+    for p in ("pickup", "delivery"):  # "8-4 Monday to Friday" = 8 AM to 4 PM, not 8 AM to 4 AM
+        pm = afternoon_end(flat.get(f"{p}_early_time"), flat.get(f"{p}_late_time"), raw_of.get(f"{p}_late_time"))
+        if pm:
+            flat[f"{p}_late_time"] = pm
+            src = db.scalar(select(LoadFieldSource).where(LoadFieldSource.load_id == load.id,
+                                                          LoadFieldSource.field_key == f"{p}_late_time"))
+            if src is not None:
+                src.value = pm
+                src.evidence = f"{src.evidence or ''} (read as {pm}: hours without AM/PM end in the afternoon)"[:2000]
     apply_flat(db, load, flat)
     db.add(LoadExtractionResult(org_id=msg.org_id, message_id=msg.id, load_id=load.id, provider=llm_cfg.provider,
                                 model=llm_cfg.model, usage=usage,
                                 raw_response={"load": ld.model_dump(), "dropped": dropped, "full": raw if idx == 0 else None}))
     load.extraction_status = "COMPLETED" if not empty else "FAILED"
+    extra = []
+    if not empty:  # Posting Policy step 1: customer recognition, profile defaults, same-day pickup (no-op when switched off)
+        extra += policy_enrich.enrich_new_load(db, load, msg, policy_settings.get_policy(db, msg.org_id))
     load.fingerprint = compute_fingerprint(to_flat(load))
     transition(db, load, S.EXTRACTION_COMPLETED)
-    extra = []
     if empty:
         extra.append({"code": "no_extraction", "kind": "extraction", "severity": "error", "field": None,
                       "message": "The email looks freight-related but no load details could be extracted. Enter the details manually."
@@ -284,7 +297,8 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
                             post_as_user_id=integ.post_as_user_id if integ else None)
     issues = list(outcome.issues)
     prev = latest_validation(db, load)
-    prev_extra = [i for i in (prev.issues if prev else []) if i.get("kind") == "extraction"]
+    prev_extra = [i for i in (prev.issues if prev else []) if i.get("kind") == "extraction"
+                  or i.get("code") == "profile_mismatch"]  # enrichment warnings carry forward; rule results are recomputed
     if load.extraction_status == "FAILED":
         prev_extra = prev_extra or [{"code": "no_extraction", "kind": "extraction", "severity": "error", "field": None,
                                      "message": "No load details were extracted; enter them manually."}]
@@ -308,6 +322,9 @@ def validate_and_route(db: Session, load_id, *, actor: str = "system") -> Load:
     if valid and actor == "system" and rules.get("ai_review_enabled", True) and load.message_id is not None:
         # automatic path only: a load a person has edited/approved is not second-guessed again
         issues += _ai_review(db, load)
+        valid = not any(i["severity"] == "error" for i in issues)
+    if valid and actor == "system":
+        issues += _policy_rules(db, load, rules)  # Posting Policy step 3: the plain-English rules from Operations
         valid = not any(i["severity"] == "error" for i in issues)
     _save_validation(db, load, valid, issues, outcome.payload if valid else None)
     if valid:
@@ -335,6 +352,41 @@ def _ai_review(db: Session, load: Load) -> list[dict]:
             + ("approved" if not rec.get("errors") else f"flagged {rec['errors']} problem(s)")
             + (f" - {rec['summary']}" if rec.get("summary") else ""))
     log_activity(db, load.org_id, "ai_review", "load", str(load.id), text[:500], meta=rec)
+    return issues
+
+
+def _policy_rules(db: Session, load: Load, rules: dict) -> list[dict]:
+    """Posting Policy 'review' / 'warning' rules, including AI-condition rules. Automatic path only. AI failures are
+    handled like the AI reviewer: a temporary outage waits and retries, anything else goes to a person."""
+    policy = policy_settings.from_rules(rules)
+    if not policy.get("enabled"):
+        return []
+    integ = ts_service.get_integration(db, load.org_id)
+    from .truckstop.mapping import merged_mapping
+    mapping = merged_mapping(integ.mapping_config if integ else None)
+    ctx = policy_engine.load_context(load, to_flat(load))
+    matched = policy_engine.matched_rules(policy.get("rules") or [], ctx, mapping)
+    issues = policy_engine.controls(matched, {"review", "warning"})
+    stopped = any(r.get("stop") for r in matched)
+    ai_rules = [] if stopped else policy_engine.ai_candidates(policy.get("rules") or [], ctx, mapping)
+    if ai_rules:
+        try:
+            llm, _cfg = active_llm(db, load.org_id)
+            issues += policy_ai.ai_issues(policy_ai.judge(db, load, ai_rules, llm))
+        except (LLMError, NoLLMConfigured) as e:
+            if isinstance(e, LLMError) and is_transient_llm_error(e):
+                raise
+            log_activity(db, load.org_id, "policy_rules_failed", "load", str(load.id), f"{load.internal_load_id}: {str(e)[:200]}")
+            issues.append({"code": "policy_ai_unavailable", "kind": "policy", "severity": "error", "field": None,
+                           "message": f"The AI could not check the policy rules ({str(e)[:160]}). Check this load and approve it manually."})
+    if matched or ai_rules:
+        broken = [i for i in issues if i["severity"] == "error"]
+        log_activity(db, load.org_id, "policy_rules", "load", str(load.id),
+                     f"{load.internal_load_id}: rules applied: " + (", ".join(r["name"] for r in matched) or "none")
+                     + (f"; {len(ai_rules)} AI-checked" if ai_rules else "")
+                     + (f"; {len(broken)} sent to review" if broken else "")
+                     + (f"; {len(issues) - len(broken)} warning(s)" if len(issues) > len(broken) else ""),
+                     meta={"matched": [r["id"] for r in matched], "issues": [i["message"] for i in issues]})
     return issues
 
 

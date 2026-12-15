@@ -159,6 +159,9 @@ class Load(Base, TimestampMixin):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     extraction_status: Mapped[str] = mapped_column(String(20), default="PENDING")  # PENDING|COMPLETED|FAILED
     duplicate_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    customer_profile_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("customer_profiles.id", ondelete="SET NULL"),
+                                                                 nullable=True)
+    customer_profile = relationship("CustomerProfile")
     stops = relationship("LoadStop", back_populates="load", cascade="all, delete-orphan", order_by="LoadStop.sequence")
     rate = relationship("LoadRate", back_populates="load", uselist=False, cascade="all, delete-orphan")
     dimensions = relationship("LoadDimension", back_populates="load", uselist=False, cascade="all, delete-orphan")
@@ -401,6 +404,34 @@ class BackgroundJob(Base):
     dedupe_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class CustomerProfile(Base, TimestampMixin):
+    """Customer master data kept by Operations (no developer needed): how to recognise a customer's emails and what to
+    fill in when an email leaves it out. Internal only: nothing here is sent to Truckstop except carrier_notes."""
+    __tablename__ = "customer_profiles"
+    __table_args__ = (UniqueConstraint("org_id", "name"),)
+    id: Mapped[uuid.UUID] = _pk()
+    org_id: Mapped[uuid.UUID] = _org()
+    name: Mapped[str] = mapped_column(String(200))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # recognition: exact sender addresses, sender domains, and names/keywords that identify the customer in a
+    # forwarded email (also scrubbed from public notes)
+    sender_emails: Mapped[list] = mapped_column(JSONB, default=list)
+    email_domains: Mapped[list] = mapped_column(JSONB, default=list)
+    aliases: Mapped[list] = mapped_column(JSONB, default=list)
+    # defaults used only when the email does not say
+    default_equipment_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    default_equipment_requirements: Mapped[str | None] = mapped_column(Text, nullable=True)
+    default_commodity: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    default_weight_lbs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # pickup date when the email gives none: received on a business day before the cutoff (business time zone) ->
+    # that day, otherwise the next business day
+    same_day_pickup: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    pickup_cutoff: Mapped[str | None] = mapped_column(String(5), nullable=True)  # "HH:MM"; empty = 12:00
+    operational_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)  # internal only
+    carrier_notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # added to the public posting note
+    updated_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
 
 
 class GoogleOAuthSetting(Base, TimestampMixin):

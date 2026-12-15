@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft, Download, Info, Paperclip, RefreshCw, RotateCw, Rocket, Trash2, EyeOff, CheckCircle2, ShieldCheck } from "lucide-react";
 import { api, downloadFile } from "@/lib/api";
-import type { FieldSchemaItem, Issue, LoadAction, LoadDetail } from "@/lib/types";
+import type { FieldSchemaItem, Issue, LoadAction, LoadDetail, LoadPolicyView } from "@/lib/types";
 import { fmtBytes, fmtDateTime, titleCase } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import {
@@ -43,6 +43,60 @@ function JsonViewer({ title, value }: { title: string; value: unknown }) {
   );
 }
 
+const POLICY_SOURCE: Record<string, string> = { customer_profile: "customer profile", policy_rule: "policy rule" };
+const money = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `$${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}`);
+
+/** Posting Policy module: which rules apply to this load, in order, and exactly what carriers see. */
+function PolicyPanel({ loadId, version }: { loadId: string; version: string }) {
+  const v = useAsync(() => api.get<LoadPolicyView>(`/loads/${loadId}/policy`), [loadId, version]);
+  const d = v.data;
+  return (
+    <Card title={<span className="flex items-center gap-2"><ShieldCheck className="h-4 w-4" /> Posting Policy</span>}
+      actions={d && <Badge tone={d.enabled ? "green" : "gray"}>{d.enabled ? "ON" : "OFF"}</Badge>}>
+      {v.loading && !d ? <Skeleton className="h-24" /> : v.error ? <ErrorBanner message={v.error} onRetry={v.reload} /> : !d ? null : (
+        <div className="space-y-3 text-sm">
+          {!d.enabled && <p className="text-slate-500">The Posting Policy is off: this load is posted as extracted. <Link className="text-blue-700 hover:underline" href="/posting-policy">Posting Policy</Link></p>}
+          <div className="flex justify-between gap-2"><span className="text-slate-600">Customer</span>
+            <span className="text-right">{d.customer ? <Link className="text-blue-700 hover:underline" href="/customers">{d.customer.name}</Link> : "not recognised"}</span></div>
+          {d.customer?.operational_instructions && <p className="rounded bg-amber-50 p-2 text-xs text-amber-900"><b>Ops instructions:</b> {d.customer.operational_instructions}</p>}
+          {d.enabled && (
+            <div className="rounded-md bg-slate-50 p-2">
+              <div className="grid grid-cols-2 gap-2">
+                <div><div className="text-xs text-slate-500">Customer rate (internal)</div><div className="font-medium">{money(d.customer_rate)}</div></div>
+                <div><div className="text-xs text-slate-500">Carrier rate (posted)</div><div className="font-medium text-emerald-700">{money(d.carrier_rate)}</div></div>
+              </div>
+              {d.rate_steps.length > 0 && <ol className="mt-1 list-decimal pl-4 text-xs text-slate-500">{d.rate_steps.map((s) => <li key={s}>{s}</li>)}</ol>}
+            </div>
+          )}
+          {d.enabled && (
+            <div><div className="text-xs font-medium text-slate-500">Rules applied (in order)</div>
+              {d.matched.length === 0 ? <p className="text-xs text-slate-500">None of the rules match this load.</p> : (
+                <ol className="mt-1 list-decimal space-y-0.5 pl-4 text-xs">{d.matched.map((m) => <li key={m.id}>{m.name}</li>)}</ol>)}
+              {d.ai_rules.length > 0 && <p className="mt-1 text-xs text-slate-500">AI-checked before posting: {d.ai_rules.map((r) => r.name).join(", ")}</p>}
+            </div>
+          )}
+          {d.controls.length > 0 && (
+            <ul className="space-y-1">{d.controls.map((c) => (
+              <li key={c.message} className={`rounded p-2 text-xs ${c.severity === "error" ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-900"}`}>{c.message}</li>
+            ))}</ul>
+          )}
+          {d.filled_by_policy.length > 0 && (
+            <div><div className="text-xs font-medium text-slate-500">Filled by the policy (the email did not say)</div>
+              <ul className="mt-1 space-y-1">{d.filled_by_policy.map((f) => (
+                <li key={f.field} className="text-xs"><b>{titleCase(f.field.replace(/_/g, " "))}:</b> {String(f.value ?? "—")} <span className="text-slate-500">({POLICY_SOURCE[f.source] ?? f.source}{f.why ? `: ${f.why}` : ""})</span></li>
+              ))}</ul></div>
+          )}
+          {d.changes.filter((c) => !c.startsWith("Rate:")).length > 0 && (
+            <div><div className="text-xs font-medium text-slate-500">Public posting</div>
+              <ul className="mt-1 list-disc space-y-1 pl-4 text-xs">{d.changes.filter((c) => !c.startsWith("Rate:")).map((c) => <li key={c}>{c}</li>)}</ul></div>
+          )}
+          <JsonViewer title="public posting (what carriers see)" value={d.public_payload} />
+          {d.enabled && <JsonViewer title="internal data (before the policy)" value={d.internal_payload} />}
+        </div>
+      )}
+    </Card>
+  );
+}
 // Truckstop delete reason codes (Load State Reason Codes). Truckstop has no "booked" code: a booked load is sent as
 // 0 (not specified) with "Booked" in the comment.
 const DELETE_REASONS = [
@@ -314,6 +368,8 @@ export default function LoadDetailPage() {
               </ol>
             )}
           </Card>
+
+          <PolicyPanel loadId={id} version={`${data.load.status}|${data.posting_attempts.length}|${JSON.stringify(data.fields)}`} />
 
           <Card title="Truckstop">
             <div className="space-y-2 text-sm">

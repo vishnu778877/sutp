@@ -166,7 +166,17 @@ def passes_filters(rules: dict, sender: str, subject: str, received: datetime) -
                 return False
         except ValueError:
             pass
+    floor = _resume_floor(rules)
+    if floor and received is not None:
+        r = received if received.tzinfo else received.replace(tzinfo=timezone.utc)
+        if r < floor:
+            return False
     return True
+
+
+def _resume_floor(rules: dict) -> datetime | None:
+    from ..pause import resume_floor
+    return resume_floor(rules)
 
 
 def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClient | None = None) -> dict:
@@ -181,9 +191,9 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
         state = GmailSyncState(org_id=account.org_id, account_id=account.id)
         db.add(state)
         db.flush()
-    if not rules.get("gmail_monitoring_enabled", True):
+    if not rules.get("gmail_monitoring_enabled", True) or (rules.get("processing") or {}).get("paused"):
         state.next_sync_at = utcnow() + timedelta(seconds=sync_frequency(account))
-        return stats
+        return stats  # the read position is kept, so on resume the paused period can still be fetched
     client = client or client_for(db, account)
     after = None
     if rules.get("processing_start_date"):
@@ -196,6 +206,9 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
         after = max(after, resume) if after else resume
     if after is None:
         after = utcnow() - timedelta(days=2)  # first run without a start date: don't ingest whole history
+    floor = _resume_floor(rules)
+    if floor and floor > after:  # resumed "from now" / from a chosen time: don't fetch what came before it
+        after = floor
     labels = None
     try:
         if rules.get("label_filters"):

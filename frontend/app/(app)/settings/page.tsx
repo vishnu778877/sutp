@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Plus, PlayCircle, Power, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import type { LlmConfig, LlmProviderInfo, Rules, UserRow, Role } from "@/lib/types";
+import { EmailProcessingCard } from "@/components/EmailProcessing";
 import { fmtDate } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import {
@@ -218,6 +219,7 @@ export default function SettingsPage() {
   return (
     <>
       <PageHeader title="Settings" />
+      <div className="mb-4"><EmailProcessingCard /></div>
       <Tabs value={tab} onChange={setTab} tabs={[{ key: "providers", label: "AI Providers" }, { key: "users", label: "Users" }, { key: "notifications", label: "Notifications" }]} />
       {tab === "providers" && <Providers />}
       {tab === "users" && <Users />}

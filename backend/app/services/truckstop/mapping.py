@@ -56,7 +56,9 @@ PAYLOAD_SCHEMA = {
         "loadStops": {
             "type": "array", "minItems": 2, "maxItems": 20,
             "items": {
-                "type": "object", "required": ["type", "sequence", "earlyDateTime", "lateDateTime", "location"],
+                # dates are optional per stop: the posting policy may keep the delivery date internal (verified on
+                # staging: Truckstop accepts a delivery stop without dates). The pickup date is a hard requirement upstream.
+                "type": "object", "required": ["type", "sequence", "location"],
                 "additionalProperties": False,
                 "properties": {
                     "type": {"type": "integer"}, "sequence": {"type": "integer", "minimum": 1},
