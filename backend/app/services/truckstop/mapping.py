@@ -219,6 +219,12 @@ def map_options(*texts: str | None, mapping: dict) -> list[int]:
 COUNTRY_CODES = {"US": "USA", "USA": "USA", "CA": "CAN", "CAN": "CAN", "MX": "MEX", "MEX": "MEX"}
 
 
+def state_country(state: str | None) -> str | None:
+    """'AB' (Alberta) is in Canada: an email that names only the province must not be posted as 'AB, USA'."""
+    from ..normalization import state_country as _sc
+    return _sc((state or "").strip().upper() or None)
+
+
 def country_code(value: str | None) -> str:
     """Truckstop accepts only USA / MEX / CAN (3 letters); internal data uses ISO-2. Blank defaults to USA."""
     return COUNTRY_CODES.get((value or "US").strip().upper(), (value or "").strip().upper())
@@ -272,7 +278,7 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
     ):
         pre = kind + "_"
         loc: dict[str, Any] = {"city": flat.get(pre + "city"), "state": flat.get(pre + "state"),
-                               "countryCode": country_code(flat.get(pre + "country"))}
+                               "countryCode": country_code(flat.get(pre + "country") or state_country(flat.get(pre + "state")))}
         for k, src in (("locationName", "company"), ("streetAddress1", "address"), ("postalCode", "zip")):
             if flat.get(pre + src):
                 loc[k] = flat[pre + src]

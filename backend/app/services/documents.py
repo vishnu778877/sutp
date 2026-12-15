@@ -20,6 +20,7 @@ TEXT_EXT = {".pdf", ".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".docx", ".doc", "
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 SUPPORTED_EXT = TEXT_EXT | IMAGE_EXT
 MAX_TEXT_CHARS = 60_000
+SHEET_MAX_CHARS = 400_000  # spreadsheets are read in parts (ai.split_sheet), so a long export is kept whole
 
 # attachments that arrive without a usable extension are typed by their MIME type
 MIME_EXT = {
@@ -257,8 +258,12 @@ def prepare_image(data: bytes) -> tuple[str, bytes]:
     return "image/jpeg", out.getvalue()
 
 
-def _cap(text: str) -> str:
-    return text[:MAX_TEXT_CHARS]
+def _cap(text: str, limit: int = MAX_TEXT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit("\n", 1)[0]  # whole rows only
+    left = text[len(cut):].count("\n")
+    return cut + f"\n[... file too long: {left} more line(s) not read ...]"
 
 
 def _pdf(data: bytes) -> str:
@@ -322,18 +327,28 @@ def _ocr_pdf(data: bytes) -> str:  # optional OCR path
 
 
 def _rows_to_text(sheet_name: str, rows) -> str:
-    lines = [f"[Sheet: {sheet_name}]"]
-    for r in rows:
-        cells = ["" if c is None else str(c).strip() for c in r]
-        if any(cells):
-            lines.append(" | ".join(cells))
-    return "\n".join(lines)
+    """One line per row. Columns empty in every data row (system exports carry dozens: 'Orig Address 2', 'Hazmat'...)
+    are left out, header included, so a long list still fits in what is read."""
+    table = [["" if c is None else str(c).strip() for c in r] for r in rows]
+    table = [r for r in table if any(r)]
+    common = []
+    if len(table) > 1:
+        width = max(len(r) for r in table)
+        col = lambda r, i: r[i] if i < len(r) else ""
+        keep = [i for i in range(width) if any(col(r, i) for r in table[1:])]
+        if len(table) > 3:  # the same value on every row ("USD", our own carrier name): said once, not on every row
+            same = [i for i in keep if len({col(r, i) for r in table[1:]}) == 1 and col(table[0], i)]
+            common = [f"{col(table[0], i)} = {col(table[1], i)}" for i in same]
+            keep = [i for i in keep if i not in same]
+        table = [[col(r, i) for i in keep] for r in table]
+    head = [f"[Sheet: {sheet_name}]"] + ([f"All rows: {'; '.join(common)}"] if common else [])
+    return "\n".join(head + [" | ".join(r) for r in table])
 
 
 def _xlsx(data: bytes) -> str:
     from openpyxl import load_workbook
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    return _cap("\n\n".join(_rows_to_text(ws.title, ws.iter_rows(values_only=True)) for ws in wb.worksheets))
+    return _cap("\n\n".join(_rows_to_text(ws.title, ws.iter_rows(values_only=True)) for ws in wb.worksheets), SHEET_MAX_CHARS)
 
 
 def _xls(data: bytes) -> str:
@@ -342,7 +357,7 @@ def _xls(data: bytes) -> str:
     out = []
     for sh in wb.sheets():
         out.append(_rows_to_text(sh.name, (sh.row_values(i) for i in range(sh.nrows))))
-    return _cap("\n\n".join(out))
+    return _cap("\n\n".join(out), SHEET_MAX_CHARS)
 
 
 def _csv(data: bytes) -> str:
@@ -351,7 +366,7 @@ def _csv(data: bytes) -> str:
         dialect = csv.Sniffer().sniff(text[:4096])
     except csv.Error:
         dialect = csv.excel
-    return _cap(_rows_to_text("csv", csv.reader(io.StringIO(text), dialect)))
+    return _cap(_rows_to_text("csv", csv.reader(io.StringIO(text), dialect)), SHEET_MAX_CHARS)
 
 
 def _docx(data: bytes) -> str:

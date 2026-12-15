@@ -221,7 +221,7 @@ def _screen(msg, cls, profile: dict) -> dict | None:
         return None
     new, why = None, ""
     if screening.is_internal(msg.sender, profile):
-        if not screening.internal_wants_posting(msg.subject, msg.body_text):
+        if not screening.internal_wants_posting(msg.subject, msg.body_text, [a.filename for a in msg.attachments]):
             new, why = "GENERAL_FREIGHT_COMMUNICATION", "internal email from our own staff"
     else:
         phrase = screening.carrier_reply_reason(msg.subject, msg.body_text)
@@ -298,8 +298,11 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
     load.fingerprint = compute_fingerprint(to_flat(load))
     transition(db, load, S.EXTRACTION_COMPLETED)
     if empty:
+        why = str((raw or {}).get("notes") or "").strip() if isinstance(raw, dict) else ""
         extra.append({"code": "no_extraction", "kind": "extraction", "severity": "error", "field": None,
-                      "message": "The email looks freight-related but no load details could be extracted. Enter the details manually."
+                      "message": ("The email looks freight-related but no load details could be extracted. "
+                                  + (f"The AI's reason: \"{why[:300]}\" " if why else "")
+                                  + "Enter the details manually.")
                       if cls.category != "UNKNOWN_NEEDS_REVIEW" else
                       "The AI could not classify this email with confidence. Review the email and enter load details if it is a load."})
     for fn in failed_atts:

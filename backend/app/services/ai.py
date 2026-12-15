@@ -88,6 +88,11 @@ Rules:
 - pickup_date: copy relative dates as written ("today", "tomorrow", "Ready" / "Ready now" = ready to load now, "week of the
   14th"); they are resolved against the email date. Never invent a date that is not written.
 - Pickup = origin, delivery = destination. Quoted/forwarded earlier messages still count as sources but prefer the newest message's values.
+- Spot-rate, bid or quote-request LISTS from a shipper's system (e.g. "Spot Rate Load Board Requests" with "TL Rate",
+  "Counter Offer", "Closing Date" columns) ARE load lists: every row with an origin and a destination is a load that needs
+  a truck; extract every row. "Closing Date" is the bid deadline, never a pickup or delivery date: use the pickup window
+  columns ("PU Window Start"/"PU Window End") for pickup_date. "TL Rate" is the rate. A row's own reference (e.g. "PTMX #",
+  "PO #") is customer_load_reference.
 - If the documents contain no postable load, return {{"loads": []}}."""
 
 
@@ -149,7 +154,60 @@ def classify_email(llm: LLMClient, *, subject: str, sender: str, received: str, 
     return _call_validated(llm, system, user, Classification)
 
 
+ROWS_PER_PART = 40  # spreadsheet rows per AI request: a 344-row export cannot be written back in one answer
+
+
+def split_sheet(text: str, rows: int = ROWS_PER_PART) -> list[str]:
+    """A spreadsheet's text ('[Sheet: x]' / header / rows...) in parts of `rows` data rows, each part with its sheet name,
+    header and the 'All rows:' line, so every part reads on its own. Text that is not a long sheet comes back whole."""
+    if "[Sheet:" not in text:
+        return [text]
+    parts, sheets = [], [s for s in re.split(r"(?=^\[Sheet: )", text, flags=re.M) if s.strip()]
+    for sh in sheets:
+        lines = sh.rstrip("\n").split("\n")
+        head = [lines[0]]
+        i = 1
+        while i < len(lines) and lines[i].startswith("All rows:"):
+            head.append(lines[i])
+            i += 1
+        if i < len(lines):
+            head.append(lines[i])  # column header
+            i += 1
+        data = lines[i:]
+        if len(data) <= rows:
+            parts.append(sh.rstrip("\n"))
+            continue
+        for k in range(0, len(data), rows):
+            parts.append("\n".join(head + data[k:k + rows]))
+    return parts or [text]
+
+
 def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, docs: list[dict]
+                  ) -> tuple[Extraction, LLMResult, list[dict]]:
+    """Like _extract_once, but a long spreadsheet is read in parts of ROWS_PER_PART rows (the first part together with the
+    email and the other files; later parts on their own) and the loads of all parts are put together."""
+    big = next((d for d in docs if d["id"].startswith("attachment:") and len(split_sheet(d["text"])) > 1), None)
+    if big is None:
+        return _extract_once(llm, subject=subject, sender=sender, received=received, docs=docs)
+    chunks = split_sheet(big["text"])
+    merged, usage, dropped, notes = Extraction(), {}, [], []
+    for n, chunk in enumerate(chunks):
+        part = {"id": big["id"], "text": chunk}
+        pdocs = [part if d is big else d for d in docs] if n == 0 else [part]
+        ext, res, drop = _extract_once(llm, subject=subject, sender=sender, received=received, docs=pdocs)
+        merged.loads.extend(ext.loads)
+        dropped.extend(drop)
+        if ext.notes:
+            notes.append(ext.notes)
+        for k, v in (res.usage or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
+    merged.notes = " | ".join(dict.fromkeys(notes))[:2000]
+    data = {"loads": [ld.model_dump() for ld in merged.loads], "notes": merged.notes, "parts": len(chunks)}
+    return merged, LLMResult(data=data, usage=usage, raw_text=""), dropped
+
+
+def _extract_once(llm: LLMClient, *, subject: str, sender: str, received: str, docs: list[dict]
                   ) -> tuple[Extraction, LLMResult, list[dict]]:
     """docs: [{id: 'email_body'|'attachment:<name>', text}]. Returns (validated extraction, raw llm result, dropped candidates)."""
     user = _build_user(subject, sender, received, docs)

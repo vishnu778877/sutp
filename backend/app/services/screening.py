@@ -59,8 +59,14 @@ def carrier_reply_reason(subject: str, body: str) -> str | None:
     return " ".join(m.group(0).split())[:80] if m else None
 
 
-def internal_wants_posting(subject: str, body: str) -> bool:
-    """Our own staff forwarding a customer's load, or explicitly asking for a load to be posted."""
+LIST_FILE_EXT = (".xlsx", ".xlsm", ".xls", ".csv", ".tsv")
+
+
+def internal_wants_posting(subject: str, body: str, attachment_names: list[str] | None = None) -> bool:
+    """Our own staff forwarding a customer's load, explicitly asking for a load to be posted, or sending a load list as a
+    spreadsheet (staff do not mail spreadsheets to the load inbox to chat: "list" + an .xlsx means "post these")."""
+    if any(str(n or "").lower().endswith(LIST_FILE_EXT) for n in attachment_names or []):
+        return True
     return bool(_FORWARD.search(subject or "")) or bool(_POST_REQUEST.search(f"{subject}\n{newest_part(body)}"))
 
 
