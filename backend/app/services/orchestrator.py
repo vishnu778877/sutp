@@ -145,7 +145,8 @@ def process_message(db: Session, message_id) -> dict:
     return {"classification": cls.category, "loads": len(created)}
 
 
-_TRANSIENT_LLM = re.compile(r"HTTP (408|409|429|5\d\d)\b|request failed")
+# 402 = the AI account is out of credit: emails wait (nothing is lost) until it is topped up
+_TRANSIENT_LLM = re.compile(r"HTTP (402|408|409|429|5\d\d)\b|request failed|credits are depleted|billing", re.I)
 
 
 def is_transient_llm_error(e: Exception) -> bool:

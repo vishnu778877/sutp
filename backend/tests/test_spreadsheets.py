@@ -119,3 +119,10 @@ def test_a_part_too_big_for_one_reply_is_read_in_halves_without_losing_rows():
                                        {"id": "attachment:list.xlsx", "text": text}])
     got = sorted(ld.fields["pickup_city"][0].value for ld in ext.loads)
     assert got == sorted(f"TOWN{i}" for i in range(50))
+
+
+def test_an_ai_account_out_of_credit_makes_emails_wait_not_fail():
+    from app.services import orchestrator as orch
+    from app.services.llm.providers import LLMError
+    assert orch.is_transient_llm_error(LLMError('gemini HTTP 402: {"error": {"message": "Your prepayment credits are depleted."}}'))
+    assert not orch.is_transient_llm_error(LLMError("gemini HTTP 400: bad request"))
