@@ -112,7 +112,8 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
         if z and co == "US" and not re.fullmatch(r"\d{5}(-\d{4})?", z):
             iss.append(_issue("invalid_zip", "invalid", f"{pre}_zip", f"{label(pre + '_zip')} '{z}' is not a valid US ZIP."))
         e, l = flat.get(f"{pre}_early_time"), flat.get(f"{pre}_late_time")
-        if e and l and e > l:
+        from .normalization import is_overnight
+        if e and l and e > l and not is_overnight(e, l):  # 22:00-05:00 is a real overnight window, not a typo
             iss.append(_issue("window_inverted", "business", f"{pre}_early_time", f"{label(pre + '_early_time')} {e} is after late time {l}."))
     w = flat.get("weight")
     if w is not None and not (0 < w <= MAX_WEIGHT_LBS):
@@ -155,7 +156,8 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
     payload, map_issues = build_payload(flat, internal_load_id=truckstop_load_number(load.org_id, load.internal_load_id),
                                         mapping_cfg=mapping_cfg,
                                         post_as_user_id=post_as_user_id)
-    iss.extend(map_issues)
+    missing = {i["field"] for i in iss if i["code"] in ("missing_required", "conflict", "invalid_value")}
+    iss.extend(i for i in map_issues if i.get("field") not in missing)  # "Equipment 'None' is not mapped" repeats 'missing'
     matched = policy_matches(load, flat, rules, mapping_cfg)  # Posting Policy (None when switched off)
     if matched:
         from ..policy.engine import controls

@@ -19,7 +19,7 @@ from ..models import (GmailAttachment, GmailMessage, Load, LoadExtractionResult,
                       TruckstopIntegration, TruckstopPostedLoad, TruckstopPostingAttempt, utcnow)
 from ..state_machine import transition
 from ..timeutil import business_date, business_today
-from . import ai, documents
+from . import ai, documents, locations
 from .activity import log_activity, notify
 from .duplicates import check_duplicate
 from .jobs import enqueue
@@ -66,10 +66,16 @@ def process_message(db: Session, message_id) -> dict:
 
     # attachments -> text. Images and scanned PDFs have no text layer: documents.extract_text raises NeedsVision with
     # prepared page images, which the AI model (or its backup) transcribes through read_image.
+    msg.body_text = documents.clean_text(msg.body_text)
     docs = [{"id": "email_body", "text": msg.body_text[:documents.MAX_TEXT_CHARS]}]
     vision = {"images_read": 0}
-    for att in msg.attachments:
+    # documents first, then images largest first: the AI image budget goes to real screenshots/scans before the small
+    # signature logos that come with almost every email
+    order = sorted(msg.attachments, key=lambda a: (documents.is_image(a.filename), -(a.size_bytes or 0)))
+    for att in order:
         if att.extraction_status == "PENDING" and att.storage_key:
+            if _reuse_earlier_read(db, att):
+                continue
             try:
                 att.extracted_text = documents.extract_text(att.filename, documents.get_storage().get(att.storage_key))
                 att.extraction_status = "DONE"
@@ -79,6 +85,7 @@ def process_message(db: Session, message_id) -> dict:
                 _transcribe_attachment(llm, att, nv, vision)
             except Exception as e:
                 att.extraction_status, att.extraction_error = "FAILED", str(e)[:500]
+    for att in msg.attachments:
         if att.extraction_status == "DONE" and att.extracted_text:
             docs.append({"id": f"attachment:{att.filename}", "text": att.extracted_text})
     failed_atts = [a.filename for a in msg.attachments if a.extraction_status == "FAILED"]
@@ -146,6 +153,28 @@ def is_transient_llm_error(e: Exception) -> bool:
     return isinstance(e, LLMError) and bool(_TRANSIENT_LLM.search(str(e)))
 
 
+_REUSABLE_SKIPS = ("no readable text", "image is only")
+
+
+def _reuse_earlier_read(db, att) -> bool:
+    """The very same file (same SHA-256) was read before in this organization: reuse that result instead of reading it
+    again. Signature logos come with every email from a sender; without this each copy was sent to the AI again."""
+    if not att.sha256:
+        return False
+    prev = db.scalar(select(GmailAttachment).where(
+        GmailAttachment.org_id == att.org_id, GmailAttachment.sha256 == att.sha256, GmailAttachment.id != att.id,
+        GmailAttachment.extraction_status.in_(("DONE", "SKIPPED"))).order_by(GmailAttachment.created_at.desc()).limit(1))
+    if prev is None:
+        return False
+    if prev.extraction_status == "DONE" and prev.extracted_text:
+        att.extracted_text, att.extraction_status, att.extraction_error = prev.extracted_text, "DONE", None
+        return True
+    if prev.extraction_status == "SKIPPED" and (prev.extraction_error or "").startswith(_REUSABLE_SKIPS):
+        att.extraction_status, att.extraction_error = "SKIPPED", prev.extraction_error
+        return True
+    return False  # e.g. skipped only because the earlier email had too many images: read it now
+
+
 def _transcribe_attachment(llm, att, nv: "documents.NeedsVision", vision: dict) -> None:
     """Image or scanned-PDF pages -> text through the AI model (read_image, which also falls back to the backup provider).
     At most documents.MAX_IMAGES_PER_EMAIL images are read per email. A temporary provider error (rate limit, outage,
@@ -170,7 +199,7 @@ def _transcribe_attachment(llm, att, nv: "documents.NeedsVision", vision: dict) 
             else f"no readable text in this {nv}"
         att.extraction_status, att.extraction_error = "SKIPPED", reason
         return
-    att.extracted_text = "\n\n".join(pages)[:documents.MAX_TEXT_CHARS]
+    att.extracted_text = documents.clean_text("\n\n".join(pages))[:documents.MAX_TEXT_CHARS]
     att.extraction_status, att.extraction_error = "DONE", None
 
 
@@ -265,6 +294,7 @@ def _create_load_from_extraction(db, msg, idx, ld, cls, failed_atts, *, empty, l
     extra = []
     if not empty:  # Posting Policy step 1: customer recognition, profile defaults, same-day pickup (no-op when switched off)
         extra += policy_enrich.enrich_new_load(db, load, msg, policy_settings.get_policy(db, msg.org_id))
+        policy_enrich.roll_ready_date(db, load, msg)  # "ready since 12/08" on a list sent today = available now
     load.fingerprint = compute_fingerprint(to_flat(load))
     transition(db, load, S.EXTRACTION_COMPLETED)
     if empty:
@@ -484,6 +514,7 @@ def post_load(org_id, load_id, *, retry_attempt: bool = False) -> str:
         log.exception("unexpected posting error")
         outcome_kind, err = "uncertain", f"unexpected error: {e}"
     # ---- phase 3
+    retry_fixed = False
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id, for_update=True)
         att = db.get(TruckstopPostingAttempt, attempt_id)
@@ -505,7 +536,12 @@ def post_load(org_id, load_id, *, retry_attempt: bool = False) -> str:
         if outcome_kind == "rejected":
             att.status = "FAILED"
             transition(db, load, S.POSTING_FAILED, reason=f"Truckstop rejected the load (HTTP {http_status})")
-            notify(db, load.org_id, "failed", "Truckstop rejected a load", f"{internal_id}: {err}"[:500], load_id=load.id)
+            fixes = _fix_invalid_locations(db, load, err)
+            if fixes:  # a misspelt town in the customer's list ("PUNXSUTAWNY"): corrected, posted again once
+                transition(db, load, S.READY_TO_POST, reason="; ".join(fixes))
+                retry_fixed = True
+            else:
+                notify(db, load.org_id, "failed", "Truckstop rejected a load", f"{internal_id}: {err}"[:500], load_id=load.id)
         elif outcome_kind in ("retry", "auth"):
             att.status = "RETRYABLE"
             if outcome_kind == "auth":
@@ -514,7 +550,44 @@ def post_load(org_id, load_id, *, retry_attempt: bool = False) -> str:
         else:  # uncertain
             att.status = "UNCERTAIN"
             _schedule_retry(db, load, rules, att, err or "")
-        return load.status
+        status = load.status
+    if retry_fixed:
+        return post_load(org_id, load_id)  # once: a city corrected before is never corrected again
+    return status
+
+
+def _fix_invalid_locations(db, load, err: str | None) -> list[str]:
+    """Truckstop did not recognise a stop's city: write it the way Truckstop knows it (see services.locations). Each
+    stop's city is corrected at most once; the original spelling stays in the field's history."""
+    found = locations.INVALID_LOCATION.findall(err or "")
+    if not found:
+        return []
+    flat, meta = to_flat(load), field_meta(db, load)
+    llm = None
+    try:
+        llm, _ = active_llm(db, load.org_id)
+    except Exception:  # no AI configured: only the written variants are tried
+        pass
+    fixes = []
+    for city, state in dict.fromkeys(found):
+        for pre in ("pickup", "delivery"):
+            key, cur = f"{pre}_city", flat.get(f"{pre}_city")
+            if not cur or cur.strip().upper() != city.strip().upper() or (flat.get(f"{pre}_state") or "").upper() != state.upper():
+                continue
+            if (meta.get(key) or {}).get("source") == "location_fix":
+                continue  # corrected once already and still rejected: a person decides
+            new = locations.corrected_city(llm, cur, state)
+            if not new:
+                continue
+            apply_flat(db, load, {key: new})
+            set_field_source(db, load, key, value=new, source="location_fix", confidence=0.9,
+                             evidence=f"Truckstop does not recognise '{cur}, {state}' as written in the email; "
+                                      f"posted as '{new}'")
+            fixes.append(f"{pre} city '{cur}' -> '{new}' (Truckstop did not recognise the spelling)")
+    if fixes:
+        log_activity(db, load.org_id, "location_corrected", "load", str(load.id),
+                     f"{load.internal_load_id}: " + "; ".join(fixes), meta={"fixes": fixes})
+    return fixes
 
 
 def _schedule_retry(db, load, rules, att, reason: str) -> None:

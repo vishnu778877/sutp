@@ -4,16 +4,16 @@ Order: the email's own values always win; then the customer profile's defaults (
 then 'fill' actions of matching rules, top to bottom. A field the AI saw but could not read is never filled: it goes to
 review. When the email and the profile disagree on equipment, the email's value is kept and a warning is shown.
 Every value filled here is recorded as the field's source and in the activity log."""
-from datetime import timezone
+from datetime import date
 from sqlalchemy.orm import Session
-from ..models import GmailMessage, Load
+from ..models import CustomerProfile, GmailMessage, Load
 from ..services.activity import log_activity
 from ..services.load_repo import apply_flat, field_meta, set_field_source, to_flat
 from ..services.truckstop import service as ts_service
 from ..services.truckstop.mapping import map_equipment, merged_mapping
 from . import engine
-from ..timeutil import business_tz
-from .customers import match_customer, pickup_date_for
+from ..timeutil import business_date
+from .customers import DEFAULT_CUTOFF, match_customer, next_available
 
 SOURCE_PROFILE = "customer_profile"
 SOURCE_RULE = "policy_rule"
@@ -55,11 +55,7 @@ def enrich_new_load(db: Session, load: Load, msg: GmailMessage, policy: dict) ->
                                    "message": f"The email asks for '{flat[field]}' but {profile.name}'s profile says "
                                               f"'{default}'. The email's value is used; check it is right."})
         if profile.same_day_pickup and flat.get("pickup_date") in (None, "") and "pickup_date" not in unreadable:
-            at = msg.received_at
-            if at is not None and at.tzinfo is None:
-                at = at.replace(tzinfo=timezone.utc)
-            local = at.astimezone(business_tz()) if at else None
-            day, why = pickup_date_for(local, profile.pickup_cutoff)
+            day, why = next_available(msg.received_at, profile.pickup_cutoff)
             if day:
                 apply_flat(db, load, {"pickup_date": day})
                 set_field_source(db, load, "pickup_date", value=day, source=SOURCE_PROFILE, confidence=1.0,
@@ -83,3 +79,41 @@ def enrich_new_load(db: Session, load: Load, msg: GmailMessage, policy: dict) ->
         log_activity(db, load.org_id, "policy_applied", "load", str(load.id),
                      f"{load.internal_load_id}: " + "; ".join(applied), meta={"applied": applied})
     return issues
+
+
+SOURCE_READY = "ready_date_rule"
+MAX_READY_AGE_DAYS = 60
+
+
+def roll_ready_date(db: Session, load: Load, msg: GmailMessage) -> str | None:
+    """A daily ready list ("Date Ready 12/08", "Ready since Monday") still offering a load whose ready date is before
+    the day the email was sent means the load is available NOW, not that its pickup is in the past. Such a pickup date
+    becomes the next available day (same day before the customer's cutoff, else the next business day). Left alone:
+    a date the email itself says is in the future/today, a date over 60 days old (more likely a typo, a person checks),
+    and a load whose delivery date has also passed (stale). Returns what was done, for the activity log."""
+    flat = to_flat(load)
+    raw = flat.get("pickup_date")
+    if not raw or msg.received_at is None:
+        return None
+    try:
+        stated = date.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    sent = business_date(msg.received_at)
+    if stated >= sent or (sent - stated).days > MAX_READY_AGE_DAYS:
+        return None
+    profile = db.get(CustomerProfile, load.customer_profile_id) if load.customer_profile_id else None
+    day, why = next_available(msg.received_at, profile.pickup_cutoff if profile is not None else DEFAULT_CUTOFF)
+    if not day:
+        return None
+    delivery = flat.get("delivery_date")
+    if delivery and str(delivery) < day:
+        return None  # the delivery day has gone too: the load is stale, a person decides
+    apply_flat(db, load, {"pickup_date": day})
+    set_field_source(db, load, "pickup_date", value=day, source=SOURCE_READY, confidence=1.0,
+                     evidence=f"The email lists this load as ready since {stated.isoformat()} (before it was sent): "
+                              f"available now, {why}"[:500])
+    text = f"pickup date {stated.isoformat()} (ready since) -> {day}"
+    log_activity(db, load.org_id, "policy_applied", "load", str(load.id), f"{load.internal_load_id}: {text}",
+                 meta={"applied": [text]})
+    return text

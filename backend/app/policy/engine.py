@@ -185,6 +185,9 @@ def controls(matched: list[dict], types: set[str]) -> list[dict]:
 
 def date_value(token: str, ctx: dict) -> str | None:
     local = ctx.get("_received_local")
+    if token == "next_available":  # same day before 12 PM (business time), else the next business day
+        from .customers import DEFAULT_CUTOFF, next_available
+        return next_available(local, DEFAULT_CUTOFF)[0] if local else None
     if token == "same_day":
         return local.date().isoformat() if local else None
     if token == "next_business_day":

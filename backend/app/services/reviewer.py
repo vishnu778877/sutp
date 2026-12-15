@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from ..fields import FIELD_BY_KEY
 from ..models import GmailMessage, Load
 from . import ai
-from .load_repo import to_flat
+from .load_repo import field_meta, to_flat
 from .llm.providers import LLMError
 
 MAX_DOC_CHARS = 40_000
@@ -83,6 +83,24 @@ def _supported(p: ReviewProblem, source: str) -> bool:
     return ai.evidence_in_source(s, source)
 
 
+# sources whose values were chosen by the company, not read from the email
+RULE_SOURCES = {"customer_profile", "policy_rule", "ready_date_rule", "user_edit", "location_fix"}
+
+
+def _states_other_value(p: "ReviewProblem", value, source: str) -> bool:
+    """The reviewer quotes a different value for the field that really is in the email (e.g. the email does give a
+    weight and the customer default was used by mistake): that still blocks the load."""
+    v = p.suggested_value
+    if v in (None, "") or isinstance(v, bool) or str(v).strip().lower() == str(value).strip().lower():
+        return False
+    try:
+        if float(v) == float(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return bool(p.evidence) and ai.evidence_in_source(p.evidence, source) and _supported(p, source)
+
+
 def review_load(db: Session, load: Load, llm, llm_cfg=None) -> tuple[list[dict], dict]:
     """Returns (validation issues, record for the activity log). Raises LLMError when no AI could do the review."""
     msg = db.get(GmailMessage, load.message_id)
@@ -96,6 +114,13 @@ def review_load(db: Session, load: Load, llm, llm_cfg=None) -> tuple[list[dict],
     user = ai._build_user(msg.subject, msg.sender, msg.received_at.isoformat(), docs)
     user += (f"\n\nEXTRACTED LOAD (load {load.load_index + 1} of {total} found in this email; weight in lbs, dates ISO):\n"
              + json.dumps(labelled, default=str, indent=1))
+    rule_set = {k: m for k, m in field_meta(db, load).items()
+                if m.get("source") in RULE_SOURCES and k in flat}  # values our own rules (or a person) chose
+    if rule_set:
+        user += ("\n\nVALUES SET BY THE COMPANY'S OWN RULES, NOT TAKEN FROM THE EMAIL (correct by policy: do NOT report "
+                 "them as unsupported, invented or missing from the documents; report one only if the documents "
+                 "clearly state a DIFFERENT value for this load):\n"
+                 + "\n".join(f"- {k}: {flat[k]} ({(m.get('evidence') or m.get('source'))[:200]})" for k, m in rule_set.items()))
     review, res = ai._call_validated(llm, REVIEW_SYSTEM, user, Review)
 
     source = "\n".join(d["text"] for d in docs)
@@ -104,8 +129,13 @@ def review_load(db: Session, load: Load, llm, llm_cfg=None) -> tuple[list[dict],
         key = (p.field or "").split(" (")[0].strip().lower()  # the model may echo the "key (Label)" form it was shown
         field = key if key in FIELD_BY_KEY else next((k for k, f in FIELD_BY_KEY.items() if f.label.lower() == key), None)
         sev = p.severity
+        if field is None and rule_set:  # "The document does not state a weight..." with no field named
+            named = [k for k in rule_set if k.replace("_", " ") in p.problem.lower()]
+            field = named[0] if len(named) == 1 else None
         if sev == "error" and not _supported(p, source):
             sev = "warning"  # neither the quote nor the suggested value is in the email: an unsupported claim cannot block
+        if sev == "error" and field in rule_set and not _states_other_value(p, flat.get(field), source):
+            sev = "warning"  # a rule's value (customer default, ready-date rule, a person's edit) is not a mistake
         msg_txt = f"AI reviewer: {p.problem}"
         if p.suggested_value not in (None, ""):
             msg_txt += f" Suggested: {p.suggested_value}."

@@ -7,6 +7,7 @@ flagged UNVERIFIED in the README until confirmed against the live account.
 """
 import copy
 import re
+from datetime import date as _date, timedelta as _timedelta
 from typing import Any
 import jsonschema
 from .reference import (COMMODITY_BY_ID, DEFAULT_COMMODITY_SYNONYMS, DEFAULT_EQUIPMENT_SYNONYMS, EQUIPMENT_BY_ID,
@@ -107,35 +108,81 @@ def _clean(s: str | None) -> str:
     return re.sub(r"[^a-z0-9 /'-]", "", (s or "").lower()).strip()
 
 
-def map_equipment(text: str | None, mapping: dict) -> int | None:
-    """Text -> official equipmentTypeId; matches a synonym, an official code, or an official description."""
-    t = _clean(text)
-    if not t:
-        return None
-    syn = {k.lower(): v for k, v in mapping["equipment_synonyms"].items()}
+# Truckstop's own "either" equipment types: a load that accepts a flatbed or a step deck is posted as "Flatbed or Step
+# Deck" (FSD) so both kinds of carrier see it, instead of picking one of them.
+EQUIPMENT_COMBOS = {
+    frozenset({12, 37}): 16,       # Flatbed or Step Deck
+    frozenset({12, 43}): 48,       # Flatbed or Van
+    frozenset({43, 31}): 53,       # Van or Reefer
+    frozenset({12, 43, 31}): 17,   # Flatbed, Van, or Reefer
+    frozenset({12, 37, 43}): 62,   # Flatbed, Step Deck, or Van
+    frozenset({37, 32}): 66,       # Step Deck or Removable Gooseneck
+}
+_ALT_SPLIT = re.compile(r"\s+or\s+|\s*,\s*|\s+and\s+|\s*&\s*|\s*\+\s*")
+
+
+def _map_single(t: str, syn: dict) -> int | None:
     if t in syn:
         return syn[t]
-    for i, code, desc in ((i, c, d) for i, c, d in ((i, *EQUIPMENT_BY_ID[i]) for i in EQUIPMENT_BY_ID)):
+    for i, (code, desc) in EQUIPMENT_BY_ID.items():
         if t == code.lower() or t == _clean(desc):
             return i
-    # ocean-container codes from drayage emails: "1X40HQ", "40HC", "20GP", "45' HQ"
-    if _CONTAINER_CODE.search(t):
-        return syn.get("container", 8)
-    # real wording: "53ft flatbed", "Reefer 53'", "dry van/reefer", "Flatbed w/ tarps": drop the trailer length, the
-    # count and accessories, then try again, then a whole-word synonym (longest first, so "van or reefer" beats "van")
-    s = re.sub(r"\bw/.*$", "", t)
-    s = re.sub(r"(?<![a-z0-9])\d+\s*x\s*", "", s)
-    s = re.sub(r"(?<![a-z0-9])\d{2}\s*(?:ft|foot|feet|')?(?![a-z0-9])", " ", s)
-    s = re.sub(r"\s+", " ", s.replace("/", " or ")).strip(" -'")
-    if s in syn:
-        return syn[s]
-    for i, code, desc in ((i, *EQUIPMENT_BY_ID[i]) for i in EQUIPMENT_BY_ID):
-        if s and (s == code.lower() or s == _clean(desc)):
-            return i
+    return None
+
+
+def _whole_word(s: str, syn: dict) -> int | None:
     for k in sorted(syn, key=len, reverse=True):
         if len(k) > 2 and re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", s):
             return syn[k]
     return None
+
+
+def combine_equipment(ids: list[int]) -> int | None:
+    """Several accepted trailer types -> one Truckstop type: an exact 'either' type, else the best 'either' type for
+    the first two, else the first type named (the customer's main choice)."""
+    uniq = list(dict.fromkeys(ids))
+    if not uniq:
+        return None
+    if len(uniq) == 1:
+        return uniq[0]
+    exact = EQUIPMENT_COMBOS.get(frozenset(uniq))
+    if exact:
+        return exact
+    for size in range(len(uniq) - 1, 1, -1):  # FB/SD/Conestoga/Curtainside -> the combo of the ones Truckstop has together
+        for combo, cid in EQUIPMENT_COMBOS.items():
+            if len(combo) == size and combo <= set(uniq):
+                return cid
+    return uniq[0]
+
+
+def map_equipment(text: str | None, mapping: dict) -> int | None:
+    """Text -> official equipmentTypeId; matches a synonym, an official code, or an official description. Alternatives
+    ("48' FLATBED or STEPDECK", "FB/SD/C/CS") become Truckstop's matching 'either' type."""
+    t = _clean(text)
+    if not t:
+        return None
+    syn = {k.lower(): v for k, v in mapping["equipment_synonyms"].items()}
+    hit = _map_single(t, syn)
+    if hit is not None:
+        return hit
+    # ocean-container codes from drayage emails: "1X40HQ", "40HC", "20GP", "45' HQ"
+    if _CONTAINER_CODE.search(t):
+        return syn.get("container", 8)
+    # real wording: "53ft flatbed", "Reefer 53'", "dry van/reefer", "Flatbed w/ tarps": drop the trailer length, the
+    # count and accessories, then try again
+    s = re.sub(r"\bw/.*$", "", t)
+    s = re.sub(r"(?<![a-z0-9])\d+\s*x\s*", "", s)
+    s = re.sub(r"(?<![a-z0-9])\d{1,2}\s*(?:ft|foot|feet|')?(?![a-z0-9])", " ", s)
+    s = re.sub(r"\s+", " ", s.replace("/", " or ")).strip(" -'")
+    hit = _map_single(s, syn)
+    if hit is not None:
+        return hit
+    parts = [p.strip(" -'") for p in _ALT_SPLIT.split(s) if p.strip(" -'")]
+    if len(parts) > 1:  # alternatives: every part that names a trailer type counts
+        ids = [i for i in (_map_single(p, syn) or _whole_word(p, syn) for p in parts) if i is not None]
+        if ids:
+            return combine_equipment(ids)
+    return _whole_word(s, syn)
 
 
 _CONTAINER_CODE = re.compile(r"(?<![a-z0-9])(?:\d+\s*x\s*)?(?:20|40|45)\s*'?\s*(?:ft\s*)?(?:hq|hc|gp|dv|st|rf|ot|fr)(?![a-z0-9])")
@@ -229,9 +276,12 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
         for k, src in (("locationName", "company"), ("streetAddress1", "address"), ("postalCode", "zip")):
             if flat.get(pre + src):
                 loc[k] = flat[pre + src]
+        late_date = date
+        if date and early and late and late < early and early >= "18:00" and late <= "09:00":
+            late_date = (_date.fromisoformat(date) + _timedelta(days=1)).isoformat()  # overnight: ends next morning
         stop: dict[str, Any] = {"type": m["stop_type_ids"][kind], "sequence": seq,
                                 "earlyDateTime": _dt(date, early) if date else None,
-                                "lateDateTime": _dt(date, late) if date else None, "location": loc}
+                                "lateDateTime": _dt(late_date, late) if date else None, "location": loc}
         if flat.get(pre + "contact_name"):
             stop["contactName"] = flat[pre + "contact_name"]
         if flat.get(pre + "contact_phone"):

@@ -36,6 +36,12 @@ class MockTruckstopClient:
             return ApiResult(201, {"loadId": guid, "loadState": {"loadStateId": 1, "loadStateDescription": "Posted"},
                                    "loadNumber": payload.get("loadNumber")}, {"Location": f"/loadmanagement/v2/load/{guid}"},
                              "mock-corr")
+        if step == "invalid_location":  # Truckstop's answer for a town it does not know (code 50)
+            loc = payload["loadStops"][-1]["location"]
+            where = f"{loc.get('city')}, {loc.get('state')}, {loc.get('countryCode')}"
+            raise TruckstopRejected("HTTP 400: invalid location", status=400, body={
+                "errors": {"LoadStops": ["50", f"The location {where} is invalid.", "InvalidLocation"]},
+                "statusSet": [{"code": 50, "field": "LoadStops", "message": f"The location {where} is invalid."}]})
         if step == "invalid":
             raise TruckstopRejected("HTTP 400: invalid payload", status=400, body={"errors": ["mock invalid"]})
         if step == "auth":

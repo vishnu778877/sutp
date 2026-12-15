@@ -9,12 +9,13 @@ from app.services.llm.providers import LLMResult
 
 
 class FakeLLM:
-    def __init__(self, classification=None, extraction=None, transcription="", vision_error=None, review=None):
+    def __init__(self, classification=None, extraction=None, transcription="", vision_error=None, review=None, city_fix=None):
         self.review = review or {"verdict": "approve", "problems": [], "summary": "all values match the email"}
         self.review_prompts = []
         self.classification = classification or {"category": "NEW_LOAD", "is_freight_related": True, "confidence": 0.95}
         self.extraction = extraction or {"loads": []}
         self.transcription, self.vision_error = transcription, vision_error
+        self.city_fix = city_fix
         self.calls = []
         self.classify_prompts, self.image_calls = [], []
 
@@ -29,6 +30,8 @@ class FakeLLM:
         if "You classify inbound emails" in system:
             self.classify_prompts.append(user)
             return LLMResult(self.classification, {}, "")
+        if "correct the spelling of a North American city" in system:
+            return LLMResult({"city": self.city_fix or ""}, {}, "")
         if "freight-load reviewer" in system:
             self.review_prompts.append(user)
             if isinstance(self.review, Exception):

@@ -241,6 +241,11 @@ def norm_time(v):
     return f"{h:02d}:{mi:02d}"
 
 
+def is_overnight(early: str | None, late: str | None) -> bool:
+    """'UNLOAD 10 PM - 5 AM ONLY': a window that starts in the evening and ends the next morning (HH:MM strings)."""
+    return bool(early and late and late < early and early >= "18:00" and late <= "09:00")
+
+
 def afternoon_end(early: str | None, late: str | None, late_raw: str | None) -> str | None:
     """Business hours written without AM/PM ('8-4', '6:30 - 4:30') end in the afternoon. When the end time is earlier
     than the start, has no explicit AM, and adding 12 hours makes a sensible window, return the PM end time
@@ -333,6 +338,18 @@ _ALTERNATIVES = re.compile(r"_contact_(name|phone|email)$|^customer_load_referen
 _COMBINE = {"equipment_requirements", "special_instructions", "load_notes", "rate_notes"}
 
 
+# flatbed-family trailers a carrier can swap for one another: flatbed, step deck, conestoga, double drop, maxi,
+# flatbed-or-step-deck, flatbed air-ride, flatbed with sides, step deck conestoga, landoll, extendable flatbed
+OPEN_DECK_IDS = {12, 37, 78, 9, 27, 16, 59, 18, 72, 22, 13}
+
+
+def _open_deck_alternatives(values: list) -> bool:
+    from .truckstop.mapping import map_equipment, merged_mapping
+    m = merged_mapping(None)
+    ids = [map_equipment(str(v), m) for v in values]
+    return all(i in OPEN_DECK_IDS for i in ids)
+
+
 def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None) -> dict:
     """candidates: [{value, source, confidence, evidence}] -> resolved field.
     Conflict = two or more candidates whose *normalized* values differ. We never pick a winner on conflict."""
@@ -358,6 +375,15 @@ def resolve_candidates(key: str, candidates: list[dict], ref: date | None = None
               for c in usable]
         return {"value": "; ".join(parts), "confidence": min(c.get("confidence") or 0 for c in usable),
                 "source": usable[0].get("source"), "evidence": usable[0].get("evidence"), "conflict": False, "candidates": cl}
+    if len(distinct) > 1 and key == "equipment_type" and _open_deck_alternatives([c["value"] for c in usable]):
+        # "ALL LOADS FIT A STANDARD 48 FOOT FLATBED" + this row's "S - STEPDECK" option: the load accepts either trailer,
+        # which Truckstop has as one type ("Flatbed or Step Deck"). Van vs reefer etc. stays a conflict for a person.
+        vals = list(dict.fromkeys(str(c["value"]) for c in usable))
+        cl = [{"value": c["value"], "source": c.get("source"), "confidence": c.get("confidence"), "evidence": c.get("evidence")}
+              for c in usable]
+        ev = " / ".join(dict.fromkeys(str(c.get("evidence")) for c in usable if c.get("evidence")))
+        return {"value": " or ".join(vals), "confidence": min(c.get("confidence") or 0 for c in usable),
+                "source": usable[0].get("source"), "evidence": ev[:2000] or None, "conflict": False, "candidates": cl}
     if len(distinct) > 1 and _ALTERNATIVES.search(key):
         # "Contact: Luis 949-835-0242 / Flavio 949-835-0246" lists people to call, not a disagreement: use the first, keep all
         cl = [{"value": c["value"], "source": c.get("source"), "confidence": c.get("confidence"), "evidence": c.get("evidence")}

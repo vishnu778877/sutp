@@ -112,7 +112,7 @@ Action types: {json.dumps(cat['action_types'])}
 - rate: op one of {json.dumps(cat['rate_ops'])}, value a number (percent or dollars). Adjusts what CARRIERS see; the
   customer rate is kept internally. Several rate rules accumulate in order.
 - rate_round: mode down|up|nearest, to (1, 5, 10 ...).
-- fill: field (a field key) and value; only used when the email left the field empty. Dates: same_day, next_business_day
+- fill: field (a field key) and value; only used when the email left the field empty. Dates: same_day, next_business_day, next_available (same day before 12 PM, else next business day)
   or YYYY-MM-DD.
 - public: item one of {json.dumps(cat['public_items'])} and show true/false. By default every one of these is hidden.
 - note: text added to the public posting for carriers.

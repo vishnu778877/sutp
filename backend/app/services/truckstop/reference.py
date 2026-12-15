@@ -84,6 +84,11 @@ DEFAULT_EQUIPMENT_SYNONYMS = {
     "hopper": 19, "hopper bottom": 19, "container": 8, "van or reefer": 53, "flatbed or van": 48,
     "van with liftgate": 51, "liftgate van": 51, "curtain van": 46, "curtainside": 46, "moving van": 52,
     "walking floor": 55, "auto carrier": 3, "car hauler": 3, "maxi": 27, "landoll": 22,
+    # lumber / steel shipper wording: axle configurations of a flatbed, and "tarps" meaning a tarped flatbed
+    "tandem": 12, "tandem flatbed": 12, "tri-axle": 12, "triaxle": 12, "tri axle": 12, "tri-axle flatbed": 12,
+    "tarps": 12, "tarped": 12, "tarped flatbed": 12, "flatbed truck": 12, "flatbed trucks": 12,
+    "over the road van": 43, "otr van": 43, "full dryvan": 43, "full dry van": 43, "ftl van": 43, "dry van trailer": 43,
+    "stepdeck trailer": 37, "drop deck": 37, "dropdeck": 37, "single drop": 37, "curtain side": 46, "curtainsider": 46,
 }
 
 DEFAULT_COMMODITY_SYNONYMS = {

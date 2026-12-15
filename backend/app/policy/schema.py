@@ -61,7 +61,8 @@ PUBLIC_ITEMS = {
     "company_names": "Facility / company names", "references": "Customer & PO reference numbers",
     "email_notes": "Notes from the customer's email (cleaned)", "rate_notes": "Rate notes",
 }
-DATE_TOKENS = {"same_day": "the day the email arrived", "next_business_day": "the next business day after the email"}
+DATE_TOKENS = {"same_day": "the day the email arrived", "next_business_day": "the next business day after the email",
+               "next_available": "the same day if the email arrived before 12 PM (business time), else the next business day"}
 ACTION_TYPES = {
     "rate": "Adjust the carrier rate", "rate_round": "Round the carrier rate",
     "fill": "Fill a field if the email left it empty", "public": "Show / hide in the public posting",
@@ -108,7 +109,7 @@ class Action(BaseModel):
                 try:
                     date.fromisoformat(str(self.value))
                 except ValueError:
-                    raise ValueError("a date fill needs same_day, next_business_day or a date YYYY-MM-DD")
+                    raise ValueError("a date fill needs same_day, next_business_day, next_available or a date YYYY-MM-DD")
         elif t == "public":
             if self.item not in PUBLIC_ITEMS or self.show is None:
                 raise ValueError(f"public action needs item ({', '.join(PUBLIC_ITEMS)}) and show true/false")

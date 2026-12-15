@@ -16,8 +16,8 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from ..config import get_settings
 
-TEXT_EXT = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".doc", ".txt", ".eml"}
-IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+TEXT_EXT = {".pdf", ".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".docx", ".doc", ".txt", ".eml", ".msg", ".htm", ".html"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 SUPPORTED_EXT = TEXT_EXT | IMAGE_EXT
 MAX_TEXT_CHARS = 60_000
 
@@ -28,7 +28,9 @@ MIME_EXT = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
-    "image/bmp": ".bmp", "image/tiff": ".tiff",
+    "image/bmp": ".bmp", "image/tiff": ".tiff", "image/heic": ".heic", "image/heif": ".heif",
+    "application/vnd.ms-outlook": ".msg", "text/html": ".html", "text/tab-separated-values": ".tsv",
+    "application/vnd.ms-excel.sheet.macroenabled.12": ".xlsm",
 }
 
 # images sent to the model: longest side capped (enough for small print on a load sheet), JPEG re-encoded
@@ -165,16 +167,29 @@ class ImageTooSmall(Exception):
     """A logo, signature image or tracking pixel: not worth an AI call."""
 
 
+def clean_text(text: str | None) -> str:
+    """Text safe to store: PostgreSQL text cannot hold NUL bytes (a PDF or .doc with one used to fail the whole email)."""
+    return (text or "").replace("\x00", "")
+
+
 def extract_text(filename: str, data: bytes) -> str:
+    return clean_text(_extract(filename, data))
+
+
+def _extract(filename: str, data: bytes) -> str:
     ext = Path(filename.lower()).suffix
     if ext == ".pdf":
         return _pdf(data)
-    if ext == ".xlsx":
+    if ext in (".xlsx", ".xlsm"):
         return _xlsx(data)
     if ext == ".xls":
         return _xls(data)
-    if ext == ".csv":
+    if ext in (".csv", ".tsv"):
         return _csv(data)
+    if ext == ".msg":
+        return _msg(data)
+    if ext in (".htm", ".html"):
+        return _cap(html_to_text(_decode(data)))
     if ext == ".docx":
         return _docx(data)
     if ext == ".doc":
@@ -200,9 +215,25 @@ def _decode(data: bytes) -> str:
 
 
 # ---------------- images ----------------
+_heif_ready = False
+
+
+def _register_heif() -> None:
+    """iPhone photos (.heic / .heif) open like any other image once the HEIF plugin is registered."""
+    global _heif_ready
+    if not _heif_ready:
+        try:
+            from pillow_heif import register_heif_opener
+            register_heif_opener()
+        except ImportError:  # plugin missing: HEIC photos then fail as unreadable images, others are unaffected
+            pass
+        _heif_ready = True
+
+
 def prepare_image(data: bytes) -> tuple[str, bytes]:
     """Validate an image and re-encode it as a JPEG the AI providers all accept (first frame only, longest side capped)."""
     from PIL import Image, ImageOps, UnidentifiedImageError
+    _register_heif()
     try:
         img = Image.open(io.BytesIO(data))
         img.seek(0)
@@ -358,7 +389,8 @@ def _doc(data: bytes) -> str:
     finally:
         ole.close()
     # Word control characters: paragraph \r, cell/row end \x07, page/section breaks, field markers
-    text = text.replace("\x07\x07", "\n").replace("\r\x07", "\n").replace("\x07", " | ")  # cell end + row end = new row.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
+    text = text.replace("\x07\x07", "\n").replace("\r\x07", "\n").replace("\x07", " | ")  # cell end + row end = new row
+    text = text.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")  # paragraph, line and page breaks
     text = re.sub(r"\x13[^\x14\x15]*\x14?", "", text).replace("\x15", "")  # field codes: keep the shown result only
     text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
     text = re.sub(r"[ \t]+", " ", text)
@@ -392,6 +424,53 @@ def _doc_piece_text(wd: bytes, clx: bytes) -> str:
         if sum(len(p) for p in out) > MAX_TEXT_CHARS:
             break
     return "".join(out)
+
+
+# ---------------- Outlook message (.msg) ----------------
+def _msg(data: bytes, depth: int = 0) -> str:
+    """An Outlook .msg (an email dragged out of Outlook and attached): sender, subject, body and its text attachments.
+    Read through the MAPI property streams of the OLE file ([MS-OXMSG])."""
+    import olefile
+    if not olefile.isOleFile(io.BytesIO(data)):
+        raise ValueError("not an Outlook .msg file")
+    ole = olefile.OleFileIO(io.BytesIO(data))
+    try:
+        def prop(prefix: str, tag: str) -> str:
+            for kind, enc in (("001F", "utf-16-le"), ("001E", "cp1252")):
+                path = f"{prefix}__substg1.0_{tag}{kind}"
+                if ole.exists(path):
+                    return ole.openstream(path).read().decode(enc, errors="replace").rstrip("\x00")
+            return ""
+
+        def binary(path: str) -> bytes:
+            return ole.openstream(path).read() if ole.exists(path) else b""
+        sender = prop("", "0C1A") or prop("", "0042")
+        addr = prop("", "0C1F") or prop("", "5D01")
+        body = prop("", "1000")
+        html = binary("__substg1.0_10130102")
+        if html:
+            body = choose_body(body, _decode(html))
+        lines = [f"[Forwarded email] From: {sender} <{addr}>".replace(" <>", ""), f"Subject: {prop('', '0037')}", "", body]
+        for entry in sorted({e[0] for e in ole.listdir() if e[0].startswith("__attach_version1.0_#")}):
+            pre = entry + "/"
+            name = prop(pre, "3707") or prop(pre, "3704") or "attachment"
+            ext = Path(name.lower()).suffix
+            payload = binary(pre + "__substg1.0_37010102")
+            try:
+                if ext not in TEXT_EXT or not payload or (ext == ".msg" and depth >= 2):
+                    lines.append(f"\n[Attachment not read: {name}]")
+                    continue
+                text = _msg(payload, depth + 1) if ext == ".msg" else extract_text(name, payload)
+            except Exception:  # one unreadable file must not lose the message itself
+                lines.append(f"\n[Attachment not read: {name}]")
+                continue
+            lines.append(f"\n[Attachment: {name}]\n{text}")
+    finally:
+        ole.close()
+    text = "\n".join(lines).strip()
+    if len(text) < 20:
+        raise ValueError("the .msg file has no readable text")
+    return _cap(text)
 
 
 # ---------------- forwarded email (.eml / message/rfc822) ----------------

@@ -8,7 +8,7 @@ Order (first hit wins):
      load forwarded by our own staff is still recognised. Two or more profiles named in one email -> no match (we never
      guess between customers)."""
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,6 +34,23 @@ def pickup_date_for(received_local: datetime | None, cutoff: str | None) -> tupl
         d += timedelta(days=1)
     why = "after the" if received_local.weekday() < 5 else "on a weekend; cutoff"
     return d.isoformat(), f"email received {when}, {why} {cutoff} cutoff: next business day"
+
+
+def next_available(received_at: datetime | None, cutoff: str | None, now: datetime | None = None) -> tuple[str | None, str]:
+    """pickup_date_for() from an email's arrival time (any time zone; naive = UTC). When the email is processed late
+    (e.g. after processing was paused) and that day has already passed, the date is worked out from now instead: a
+    load is never posted for a day that is over."""
+    from ..timeutil import business_tz
+    if received_at is None:
+        return None, ""
+    if received_at.tzinfo is None:
+        received_at = received_at.replace(tzinfo=timezone.utc)
+    day, why = pickup_date_for(received_at.astimezone(business_tz()), cutoff)
+    now_local = (now or datetime.now(timezone.utc)).astimezone(business_tz())
+    if day and day < now_local.date().isoformat():
+        day, why = pickup_date_for(now_local, cutoff)
+        why = why.replace("email received", "processed")
+    return day, why
 
 
 def _clean_list(values, *, lower=True) -> list[str]:
