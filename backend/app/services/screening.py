@@ -62,6 +62,10 @@ def carrier_reply_reason(subject: str, body: str) -> str | None:
 LIST_FILE_EXT = (".xlsx", ".xlsm", ".xls", ".csv", ".tsv")
 
 
+def has_list_file(attachment_names: list[str] | None) -> bool:
+    return any(str(n or "").lower().endswith(LIST_FILE_EXT) for n in attachment_names or [])
+
+
 def internal_wants_posting(subject: str, body: str, attachment_names: list[str] | None = None) -> bool:
     """Our own staff forwarding a customer's load, explicitly asking for a load to be posted, or sending a load list as a
     spreadsheet (staff do not mail spreadsheets to the load inbox to chat: "list" + an .xlsx means "post these")."""
@@ -86,7 +90,8 @@ def company_context(profile: dict | None) -> str:
     if doms:
         parts.append("Senders @" + ", @".join(doms) + " are OUR OWN STAFF: their emails (rate confirmations, appointments, "
                      "replies to carriers, coordination of loads already booked) are GENERAL_FREIGHT_COMMUNICATION, unless they "
-                     "forward a customer's load or explicitly ask for a load to be posted.")
+                     "forward a customer's load, explicitly ask for a load to be posted, or send a load list as a "
+                     "spreadsheet (.xlsx/.xls/.csv) - a spreadsheet of lanes from our staff is MULTIPLE_LOADS.")
     parts.append("We post loads on load boards (DAT, Truckstop). Carriers and dispatchers who reply to or ask about a load WE "
                  "posted (\"is this load available\", \"from load posted on DAT\", their MC number, \"driver empty in ...\", "
                  "rate questions, tarps/equipment questions) are CARRIER_RESPONSE, never NEW_LOAD or LOAD_UPDATE, even when "

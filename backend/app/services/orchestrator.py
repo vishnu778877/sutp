@@ -217,11 +217,20 @@ def _log_ai_fallback(db, msg, llm) -> None:
 def _screen(msg, cls, profile: dict) -> dict | None:
     """Deterministic guard after the AI classification: carrier replies to our postings and our own staff's coordination
     emails are never loads, whatever the AI said. Changes cls in place; returns what was overridden (for the log)."""
+    names = [a.filename for a in msg.attachments]
+    if (cls.category in ai.NOT_A_LOAD and screening.is_internal(msg.sender, profile)
+            and screening.has_list_file(names)):
+        # our staff mailing a spreadsheet to the load inbox ("Loads" + .xlsx, body only a signature) is a list to post,
+        # even when the AI read it as internal chat
+        out = {"from": cls.category, "to": "MULTIPLE_LOADS", "why": "load list spreadsheet sent by our own staff"}
+        cls.category, cls.is_freight_related = "MULTIPLE_LOADS", True
+        cls.reasoning = f"[screened: {out['why']}] {cls.reasoning}"[:2000]
+        return out
     if cls.category not in ai.EXTRACTABLE and cls.category != "UNKNOWN_NEEDS_REVIEW":
         return None
     new, why = None, ""
     if screening.is_internal(msg.sender, profile):
-        if not screening.internal_wants_posting(msg.subject, msg.body_text, [a.filename for a in msg.attachments]):
+        if not screening.internal_wants_posting(msg.subject, msg.body_text, names):
             new, why = "GENERAL_FREIGHT_COMMUNICATION", "internal email from our own staff"
     else:
         phrase = screening.carrier_reply_reason(msg.subject, msg.body_text)

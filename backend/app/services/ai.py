@@ -154,7 +154,11 @@ def classify_email(llm: LLMClient, *, subject: str, sender: str, received: str, 
     return _call_validated(llm, system, user, Classification)
 
 
-ROWS_PER_PART = 40  # spreadsheet rows per AI request: a 344-row export cannot be written back in one answer
+ROWS_PER_PART = 20  # spreadsheet rows per AI request: a 344-row export cannot be written back in one answer
+
+
+class TooMuchOutput(LLMError):
+    """The answer did not fit in the model's largest reply."""
 
 
 def split_sheet(text: str, rows: int = ROWS_PER_PART) -> list[str]:
@@ -194,7 +198,7 @@ def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, d
     for n, chunk in enumerate(chunks):
         part = {"id": big["id"], "text": chunk}
         pdocs = [part if d is big else d for d in docs] if n == 0 else [part]
-        ext, res, drop = _extract_once(llm, subject=subject, sender=sender, received=received, docs=pdocs)
+        ext, res, drop = _extract_halving(llm, subject, sender, received, pdocs, part)
         merged.loads.extend(ext.loads)
         dropped.extend(drop)
         if ext.notes:
@@ -205,6 +209,32 @@ def extract_loads(llm: LLMClient, *, subject: str, sender: str, received: str, d
     merged.notes = " | ".join(dict.fromkeys(notes))[:2000]
     data = {"loads": [ld.model_dump() for ld in merged.loads], "notes": merged.notes, "parts": len(chunks)}
     return merged, LLMResult(data=data, usage=usage, raw_text=""), dropped
+
+
+def _extract_halving(llm, subject, sender, received, docs: list[dict], part: dict):
+    """One part of a sheet; when its loads do not fit in one reply (many fields per row), read it as two halves."""
+    try:
+        return _extract_once(llm, subject=subject, sender=sender, received=received, docs=docs)
+    except TooMuchOutput:
+        rows = split_sheet(part["text"], rows=1)
+        if len(rows) < 2:
+            raise
+        half = len(rows) // 2
+        out, usage, drops, notes = Extraction(), {}, [], []
+        for group in (rows[:half], rows[half:]):
+            text = split_sheet("\n".join([group[0]] + [r.split("\n")[-1] for r in group[1:]]), rows=10_000)[0]
+            sub = {"id": part["id"], "text": text}
+            ext, res, drop = _extract_halving(llm, subject, sender, received,
+                                              [sub if d is part else d for d in docs], sub)
+            out.loads.extend(ext.loads)
+            drops.extend(drop)
+            if ext.notes:
+                notes.append(ext.notes)
+            for k, v in (res.usage or {}).items():
+                if isinstance(v, (int, float)):
+                    usage[k] = usage.get(k, 0) + v
+        out.notes = " | ".join(notes)
+        return out, LLMResult(data={}, usage=usage, raw_text=""), drops
 
 
 def _extract_once(llm: LLMClient, *, subject: str, sender: str, received: str, docs: list[dict]
@@ -228,6 +258,10 @@ def _extract_once(llm: LLMClient, *, subject: str, sender: str, received: str, d
                 elif not evidence_in_source(c.evidence, src_text):
                     dropped.append({"field": key, "value": c.value, "reason": "evidence not found in source"})
                 else:
+                    if c.value in (None, "") and str(c.evidence or "").strip():
+                        # the model sometimes returns only the quote ("NEW HAVEN") without the value: the quote is the
+                        # value as written, and normalization reads it like any other
+                        c.value = str(c.evidence).strip()
                     if key == "weight":
                         c.value = weight_with_unit(c.value, src_text)
                     kept.append(c)
@@ -271,7 +305,7 @@ def _call_validated(llm: LLMClient, system: str, user: str, model: type[BaseMode
         except LLMTruncated:
             # a long multi-load email can need more output than the default: retry with a bigger limit, never parse a cut-off reply
             if max_tokens >= RETRY_MAX_TOKENS or attempt == 2:
-                raise LLMError("the email produced more extracted data than the model can return in one reply")
+                raise TooMuchOutput("the email produced more extracted data than the model can return in one reply")
             max_tokens, err = RETRY_MAX_TOKENS, None
             continue
         except LLMError as e:
