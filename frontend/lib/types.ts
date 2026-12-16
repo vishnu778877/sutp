@@ -17,6 +17,7 @@ export interface LoadListItem {
   extraction_status: "PENDING" | "COMPLETED" | "FAILED"; status: LoadStatus;
   truckstop_load_id: string | null; received_at: string; issue_count: number;
   customer_rate: number | null; posted_rate: number | null; customer_reference: string | null; truckstop_number: string | null;
+  archived?: boolean;
 }
 export interface LoadsPage { items: LoadListItem[]; total: number; page: number; page_size: number }
 

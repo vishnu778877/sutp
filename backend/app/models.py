@@ -159,6 +159,8 @@ class Load(Base, TimestampMixin):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     extraction_status: Mapped[str] = mapped_column(String(20), default="PENDING")  # PENDING|COMPLETED|FAILED
     duplicate_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    # set by the end-of-day clear: hidden from the Loads list (search still finds it); cleared when the load is reopened
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     customer_profile_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("customer_profiles.id", ondelete="SET NULL"),
                                                                  nullable=True)
     customer_profile = relationship("CustomerProfile")

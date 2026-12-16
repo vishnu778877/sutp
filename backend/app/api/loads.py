@@ -49,6 +49,7 @@ def list_item(l: Load, posted: dict, issue_counts: dict) -> dict:
     row = posted.get(l.id)
     return {"id": str(l.id), "internal_load_id": l.internal_load_id,
             "email_subject": l.message.subject if l.message else None, "sender": l.message.sender if l.message else None,
+            "archived": l.archived_at is not None,
             "origin": _place(p), "destination": _place(d), "pickup_date": p.stop_date if p else None,
             "equipment": l.equipment_type, "weight": float(l.dimensions.weight_lbs) if l.dimensions and l.dimensions.weight_lbs is not None else None,
             "rate": float(rate) if rate is not None else None, "extraction_status": l.extraction_status, "status": l.status,
@@ -93,7 +94,8 @@ def filters(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
 def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order: str = "desc", page: int = Query(1, ge=1),
                page_size: int = Query(25, ge=1, le=200), date_from: str | None = None, date_to: str | None = None,
                equipment: str | None = None, origin: str | None = None, destination: str | None = None,
-               ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+               archived: str = "", ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+    """archived: '' = hide archived loads unless searching (a caller's load must always be found), 'only', 'all'."""
     from sqlalchemy.orm import aliased
     P, D = aliased(LoadStop), aliased(LoadStop)
     stmt = (select(Load).outerjoin(GmailMessage, GmailMessage.id == Load.message_id)
@@ -104,6 +106,10 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
     if sts:
         stmt = stmt.where(Load.status.in_(sts))
     q = q.strip()
+    if archived == "only":
+        stmt = stmt.where(Load.archived_at.is_not(None))
+    elif archived != "all" and not q:
+        stmt = stmt.where(Load.archived_at.is_(None))
     if q:
         like = f"%{q}%"
         conds = [Load.internal_load_id.ilike(like), GmailMessage.subject.ilike(like), GmailMessage.sender.ilike(like),

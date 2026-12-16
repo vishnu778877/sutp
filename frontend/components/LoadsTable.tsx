@@ -23,6 +23,7 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
 }) {
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
+  const [archived, setArchived] = useState("");
   const [equipment, setEquipment] = useState("");
   const [origin, setOrigin] = useState("");
   const [destination, setDestination] = useState("");
@@ -41,9 +42,9 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
   const { data, loading, error, reload } = useAsync(
     () => api.get<LoadsPage>("/loads", {
       statuses, q: dq, sort, order, page, page_size: pageSize, date_from: dateFrom, date_to: dateTo,
-      equipment, origin: dorigin, destination: ddest,
+      equipment, origin: dorigin, destination: ddest, archived,
     }),
-    [statuses, dq, sort, order, page, dateFrom, dateTo, equipment, dorigin, ddest],
+    [statuses, dq, sort, order, page, dateFrom, dateTo, equipment, dorigin, ddest, archived],
   );
   useEffect(() => {
     if (!refreshMs) return;
@@ -56,8 +57,8 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
     if (sort === k) setOrder(order === "asc" ? "desc" : "asc"); else { setSort(k); setOrder("asc"); }
     setPage(1);
   };
-  const hasFilters = !!(q || status || equipment || origin || destination || dateFrom || dateTo);
-  const clear = () => { setQ(""); setStatus(""); setEquipment(""); setOrigin(""); setDestination(""); setDateFrom(""); setDateTo(""); setPage(1); };
+  const hasFilters = !!(q || status || equipment || origin || destination || dateFrom || dateTo || archived);
+  const clear = () => { setQ(""); setStatus(""); setArchived(""); setEquipment(""); setOrigin(""); setDestination(""); setDateFrom(""); setDateTo(""); setPage(1); };
 
   const columns: Column<LoadListItem>[] = [
     { key: "id", header: "Internal Load ID", sortKey: "internal_load_id", render: (r) => <Link href={`/loads/${r.id}`} className="font-medium text-brand-700 hover:underline">{r.internal_load_id}</Link> },
@@ -77,6 +78,7 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
     { key: "ext", header: "Extraction", render: (r) => <StatusBadge status={r.extraction_status} /> },
     { key: "status", header: "Posting Status", sortKey: "status", render: (r) => (
       <span className="inline-flex items-center gap-1.5"><StatusBadge status={r.status} />
+        {r.archived && <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500" title="Removed by the end-of-day clear; hidden from the list, still found by search">Archived</span>}
         {r.issue_count > 0 && <Badge tone="amber" title={`${r.issue_count} issue(s)`}>{r.issue_count}</Badge>}</span>
     ) },
     { key: "recv", header: "Received", sortKey: "received_at", render: (r) => <span className="whitespace-nowrap">{fmtDateTime(r.received_at)}</span> },
@@ -94,6 +96,12 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
           <Select aria-label="Status" className="w-52" value={status} onChange={(e) => reset(() => setStatus(e.target.value))}>
             <option value="">{presetStatuses ? "All in this view" : "All statuses"}</option>
             {statusOptions.map((s) => <option key={s} value={s}>{titleCase(s)}</option>)}
+          </Select>
+          <Select aria-label="Archived loads" className="w-48" value={archived} onChange={(e) => reset(() => setArchived(e.target.value))}
+            title="Loads removed by the end-of-day clear are archived: hidden here, but search always finds them">
+            <option value="">Current loads</option>
+            <option value="only">Archived loads</option>
+            <option value="all">Current + archived</option>
           </Select>
           <Select aria-label="Equipment" className="w-44" value={equipment} onChange={(e) => reset(() => setEquipment(e.target.value))}>
             <option value="">All equipment</option>

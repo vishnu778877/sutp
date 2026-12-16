@@ -9,7 +9,7 @@ import logging
 import re
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..fields import LoadStatus as S
@@ -76,9 +76,14 @@ def schedule_due(db: Session, now: datetime | None = None) -> int:
             if enqueue(db, "clear_posted", {"load_id": str(load_id), "day": day}, org_id=row.org_id,
                        dedupe_key=f"clear:{load_id}:{day}"):
                 queued += 1
+        # tidy the Loads list: ignored and duplicate loads from before the cutoff are archived too (kept, searchable)
+        tidied = db.execute(update(Load).where(Load.org_id == row.org_id, Load.archived_at.is_(None),
+                                               Load.status.in_([S.IGNORED, S.DUPLICATE_DETECTED]), Load.updated_at < cut)
+                            .values(archived_at=now).execution_options(synchronize_session=False)).rowcount
         log_activity(db, row.org_id, "daily_clear_started", "rules", None,
-                     f"End-of-day clear ({cfg['time']} {cfg['timezone']}): removing {len(rows)} load(s) from Truckstop",
-                     actor=ACTOR, meta={"cutoff": cut.isoformat(), "loads": len(rows), "day": day})
+                     f"End-of-day clear ({cfg['time']} {cfg['timezone']}): removing {len(rows)} load(s) from Truckstop, "
+                     f"archiving {tidied} ignored/duplicate load(s)",
+                     actor=ACTOR, meta={"cutoff": cut.isoformat(), "loads": len(rows), "archived": tidied, "day": day})
     return queued
 
 
@@ -88,6 +93,7 @@ def clear_one(org_id, load_id) -> str:
     from .truckstop.client import TruckstopError
     try:
         orch.delete_posted(org_id, load_id, REASON, COMMENT, ACTOR)
+        _archive(load_id)
         return "deleted"
     except LookupError:
         return "skipped"  # no longer live (deleted by hand, or posted in another Truckstop environment)
@@ -104,9 +110,17 @@ def clear_one(org_id, load_id) -> str:
         posted.deleted_at = utcnow()
         if load.status == S.POSTED_SUCCESSFULLY:
             transition(db, load, S.IGNORED, actor=ACTOR, reason="end-of-day clear: already removed on Truckstop")
+        load.archived_at = utcnow()
         log_activity(db, org_id, "truckstop_deleted", "load", str(load_id),
                      f"{load.internal_load_id} was already removed on Truckstop (end-of-day clear)", actor=ACTOR)
     return "gone"
+
+
+def _archive(load_id) -> None:
+    with session_scope() as db:
+        load = db.get(Load, load_id)
+        if load is not None and load.status == S.IGNORED:
+            load.archived_at = utcnow()
 
 
 def failed(db: Session, org_id, load_id, err) -> None:

@@ -36,6 +36,8 @@ def transition(db: Session, load: Load, dst: str, *, actor: str = "system", reas
     if not can_transition(src, dst):
         raise InvalidTransition(f"{src} -> {dst} is not allowed")
     load.status = dst
+    if load.archived_at is not None and dst not in (S.IGNORED, S.DUPLICATE_DETECTED):
+        load.archived_at = None  # reopened (re-posted, edited): back on the Loads list
     log_activity(db, load.org_id, "status_changed", "load", str(load.id),
                  f"{load.internal_load_id}: {src} -> {dst}" + (f" ({reason})" if reason else ""),
                  actor=actor, meta={"from": src, "to": dst, "reason": reason})

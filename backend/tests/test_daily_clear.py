@@ -150,3 +150,37 @@ def test_settings_validation():
     assert daily_clear.valid_settings({"time": "15:30", "timezone": "America/Phoenix"}) is None
     assert daily_clear.valid_settings({"time": "3:30pm"})
     assert daily_clear.valid_settings({"timezone": "Mars/Base"})
+
+
+def _listed(org, **kw):
+    from types import SimpleNamespace
+    from app.api.loads import list_loads
+    args = dict(statuses="", q="", sort="received_at", order="desc", page=1, page_size=200, date_from=None, date_to=None,
+                equipment=None, origin=None, destination=None, archived="")
+    args.update(kw)
+    with session_scope() as db:
+        return {i["id"] for i in list_loads(**args, ctx=SimpleNamespace(org_id=org["org_id"]), db=db)["items"]}
+
+
+def test_cleared_loads_are_archived_hidden_but_still_searchable(org, mock_ts):
+    from app.models import Load
+    cleared = _posted(org, "m1", "REF-A")
+    _set_posted_at(cleared, _az(16, 9, 0))
+    old_dup = _posted(org, "m2", "REF-B")
+    with session_scope() as db:  # an ignored load from earlier in the day is tidied away too
+        load = db.get(Load, old_dup)
+        load.status, load.updated_at = S.IGNORED, _az(16, 8, 0)
+        db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == old_dup)).deleted_at = _az(16, 8, 0)
+    review = _posted(org, "m3", "REF-C")
+    _set_posted_at(review, _az(16, 16, 0))  # posted after the cutoff: stays live and listed
+    _enable(org)
+    _tick(_az(15, 16, 0))
+    assert _tick(_az(16, 15, 30)) == 1 and _run_clear_jobs() == 1
+    c, o, r = str(cleared), str(old_dup), str(review)
+    assert _listed(org) == {r}  # the list is clean
+    assert _listed(org, archived="only") == {c, o}
+    assert _listed(org, archived="all") == {c, o, r}
+    assert c in _listed(org, q="REF-A")  # a customer calls about it: search still finds it
+    # re-posting an archived load brings it back on the list
+    assert orch.revalidate_and_post(org["org_id"], cleared, actor="tester") == S.POSTED_SUCCESSFULLY
+    assert c in _listed(org)
