@@ -1,7 +1,7 @@
 """End-of-day clear: loads live on Truckstop are removed once a day at the set local time (default 3:30 PM Arizona)."""
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import func, select
 from app.db import session_scope
 from app.fields import LoadStatus as S
 from app.models import AutomationRule, BackgroundJob, TruckstopPostedLoad
@@ -184,3 +184,24 @@ def test_cleared_loads_are_archived_hidden_but_still_searchable(org, mock_ts):
     # re-posting an archived load brings it back on the list
     assert orch.revalidate_and_post(org["org_id"], cleared, actor="tester") == S.POSTED_SUCCESSFULLY
     assert c in _listed(org)
+
+
+def test_erase_all_load_data_keeps_live_loads_unless_removed(org, mock_ts):
+    from app.models import GmailMessage, Load
+    from app.services import erase
+    live = _posted(org, "m1", "REF-L")
+    other = _posted(org, "m2", "REF-O")
+    orch.delete_posted(org["org_id"], other, "1", "", "tester")
+    with session_scope() as db:
+        assert erase.preview(db, org["org_id"]) == {"loads": 2, "live_on_truckstop": 1}
+    out = erase.erase_all(org["org_id"], remove_live=False, actor="tester")
+    assert out["loads_erased"] == 1 and out["kept_live"] == 1  # a live load is never erased while it is live
+    assert status_of(live) == S.POSTED_SUCCESSFULLY
+    out = erase.erase_all(org["org_id"], remove_live=True, actor="tester")
+    assert out["removed_from_truckstop"] == 1 and out["loads_erased"] == 1 and mock_ts.loads == {}
+    with session_scope() as db:
+        assert db.scalar(select(func.count()).select_from(Load)) == 0
+        assert db.scalar(select(func.count()).select_from(GmailMessage)) == 2  # emails are kept
+    nxt = _posted(org, "m3", "REF-N")  # new loads keep counting up
+    with session_scope() as db:
+        assert db.get(Load, nxt).internal_load_id == "LD-000003"

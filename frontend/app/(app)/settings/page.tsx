@@ -214,16 +214,77 @@ function Notifications() {
   );
 }
 
+/* ---------------- Data: erase all load data ---------------- */
+function DataTab() {
+  const { isAdmin } = useAuth();
+  const toast = useToast();
+  const info = useAsync(() => api.get<{ loads: number; live_on_truckstop: number; erasing: boolean }>("/data/loads"), []);
+  const [open, setOpen] = useState(false);
+  const [removeLive, setRemoveLive] = useState(true);
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState(false);
+  const d = info.data;
+  React.useEffect(() => {
+    if (!d?.erasing) return;
+    const t = setInterval(info.reload, 3000);
+    return () => clearInterval(t);
+  }, [d?.erasing, info.reload]);
+
+  async function erase() {
+    setBusy(true);
+    try {
+      await api.post("/data/loads/erase", { confirm: typed, remove_live: removeLive });
+      toast.push("success", "Erasing load data. This takes a minute; you'll get a notification when it's done.");
+      setOpen(false); setTyped(""); info.reload();
+    } catch (e) { toast.push("error", errMsg(e)); } finally { setBusy(false); }
+  }
+
+  if (info.loading && !d) return <Skeleton className="h-40" />;
+  if (info.error || !d) return <ErrorBanner message={info.error ?? "Unavailable"} onRetry={info.reload} />;
+  return (
+    <Card title="Erase all load data">
+      <div className="space-y-3 text-sm text-slate-700">
+        <p>Removes every load from this platform: load details, posting history, load activity and load notifications.
+          The dashboard load numbers go back to zero.</p>
+        <p><b>Kept:</b> emails (so they are not read and posted again), customers, posting policy, rules, the Gmail and
+          Truckstop connections and settings. New loads continue from the next load number.</p>
+        <p className="font-medium">{d.erasing ? "Erasing now…" : `${d.loads} load(s) on the platform, ${d.live_on_truckstop} of them live on Truckstop.`}</p>
+        <Button variant="danger" icon={<Trash2 className="h-4 w-4" />} disabled={!isAdmin || d.erasing || d.loads === 0}
+          onClick={() => setOpen(true)}>Erase all load data</Button>
+        {!isAdmin && <p className="text-xs text-slate-500">Only admins and owners can erase data.</p>}
+      </div>
+      <ConfirmDialog open={open} title="Erase all load data?" danger confirmLabel="Erase" loading={busy}
+        onCancel={() => { setOpen(false); setTyped(""); }}
+        onConfirm={() => { if (typed.trim().toUpperCase() === "ERASE") erase(); else toast.push("error", "Type ERASE to confirm"); }}
+        message={`This erases ${d.loads} load(s) and their history from the platform. It cannot be undone.`}>
+        <div className="mt-4 space-y-4">
+          {d.live_on_truckstop > 0 && (
+            <Toggle checked={removeLive} onChange={setRemoveLive}
+              label={`Also remove the ${d.live_on_truckstop} live load(s) from Truckstop`}
+              description={removeLive
+                ? "They are deleted from Truckstop first (reason: Expired), then erased here."
+                : "They stay live on Truckstop, so they are kept here too (the app must keep them to be able to delete them later). Everything else is erased."} />
+          )}
+          <Field label='Type ERASE to confirm' htmlFor="erase-confirm">
+            <Input id="erase-confirm" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
+          </Field>
+        </div>
+      </ConfirmDialog>
+    </Card>
+  );
+}
+
 export default function SettingsPage() {
   const [tab, setTab] = useState("providers");
   return (
     <>
       <PageHeader title="Settings" />
       <div className="mb-4"><EmailProcessingCard /></div>
-      <Tabs value={tab} onChange={setTab} tabs={[{ key: "providers", label: "AI Providers" }, { key: "users", label: "Users" }, { key: "notifications", label: "Notifications" }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: "providers", label: "AI Providers" }, { key: "users", label: "Users" }, { key: "notifications", label: "Notifications" }, { key: "data", label: "Data" }]} />
       {tab === "providers" && <Providers />}
       {tab === "users" && <Users />}
       {tab === "notifications" && <Notifications />}
+      {tab === "data" && <DataTab />}
     </>
   );
 }

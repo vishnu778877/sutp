@@ -8,7 +8,7 @@ from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 from ..db import get_db
 from ..fields import FIELDS, LoadStatus as S
-from ..models import (ActivityLog, GmailAttachment, GmailMessage, Load, LoadDimension, LoadRate, LoadStop,
+from ..models import (ActivityLog, BackgroundJob, GmailAttachment, GmailMessage, Load, LoadDimension, LoadRate, LoadStop,
                       TruckstopPostedLoad, TruckstopPostingAttempt)
 from ..services import orchestrator as orch
 from ..services.activity import log_activity
@@ -18,7 +18,7 @@ from ..services.rules import get_rules
 from ..services.truckstop import service as ts_service
 from ..services.truckstop.client import TruckstopError
 from ..services.truckstop.mapping import truckstop_load_number
-from .deps import Ctx, current_ctx, member_ctx
+from .deps import Ctx, admin_ctx, current_ctx, member_ctx
 
 router = APIRouter(tags=["loads"])
 
@@ -201,6 +201,35 @@ def _get(db, ctx, load_id) -> Load:
     if l is None:
         raise HTTPException(404, "Load not found")
     return l
+
+
+# ---- Settings > Data: erase all load data of the organization (emails, customers, rules, policy are kept)
+class EraseBody(BaseModel):
+    confirm: str
+    remove_live: bool = True
+
+
+@router.get("/data/loads")
+def erase_preview(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    from ..services import erase
+    pending = db.scalar(select(func.count()).select_from(BackgroundJob).where(
+        BackgroundJob.org_id == ctx.org_id, BackgroundJob.job_type == "erase_loads", BackgroundJob.status.in_(["PENDING", "RUNNING"])))
+    return {**erase.preview(db, ctx.org_id), "erasing": bool(pending)}
+
+
+@router.post("/data/loads/erase")
+def erase_all_loads(body: EraseBody, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+    if body.confirm.strip().upper() != "ERASE":
+        raise HTTPException(422, 'Type ERASE to confirm')
+    from ..services.jobs import enqueue
+    job = enqueue(db, "erase_loads", {"remove_live": body.remove_live, "actor": ctx.user.email}, org_id=ctx.org_id,
+                  dedupe_key=f"erase:{ctx.org_id}", max_attempts=2)
+    if job is None:
+        raise HTTPException(409, "An erase is already running")
+    log_activity(db, ctx.org_id, "loads_erase_requested", "organization", str(ctx.org_id),
+                 "Erase of all load data requested" + (" (live loads removed from Truckstop first)" if body.remove_live else ""),
+                 actor=ctx.user.email)
+    return {"ok": True}
 
 
 @router.get("/loads/{load_id}")

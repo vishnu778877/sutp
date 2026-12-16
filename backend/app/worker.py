@@ -76,6 +76,10 @@ def handle_job(db, job) -> None:
         db.commit()
         from .services import daily_clear
         daily_clear.clear_one(job.org_id, p["load_id"])
+    elif t == "erase_loads":
+        db.commit()
+        from .services import erase
+        erase.erase_all(job.org_id, bool(p.get("remove_live", True)), p.get("actor") or "admin")
     elif t == "post_load":
         db.commit()
         from .models import Load
