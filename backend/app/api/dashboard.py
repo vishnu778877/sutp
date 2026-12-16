@@ -23,10 +23,14 @@ def activity_dict(x: ActivityLog) -> dict:
 @router.get("/dashboard/summary")
 def summary(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
     org = ctx.org_id
+    from ..services.rules import get_rules
+    start = get_rules(db, org).get("dashboard_since")  # set by "Erase all load data": a clean dashboard from then on
+    start = datetime.fromisoformat(start) if start else datetime(2000, 1, 1, tzinfo=timezone.utc)
     counts = dict(db.execute(select(Load.status, func.count()).where(Load.org_id == org).group_by(Load.status)).all())
-    total_emails = db.scalar(select(func.count()).select_from(GmailMessage).where(GmailMessage.org_id == org))
+    total_emails = db.scalar(select(func.count()).select_from(GmailMessage).where(GmailMessage.org_id == org,
+                                                                                  GmailMessage.created_at >= start))
     processed = db.scalar(select(func.count()).select_from(GmailMessage).where(
-        GmailMessage.org_id == org, GmailMessage.status.in_(["PROCESSED", "IGNORED"])))
+        GmailMessage.org_id == org, GmailMessage.created_at >= start, GmailMessage.status.in_(["PROCESSED", "IGNORED"])))
     posted, failed = counts.get(S.POSTED_SUCCESSFULLY, 0), counts.get(S.POSTING_FAILED, 0)
     review = counts.get(S.NEEDS_HUMAN_REVIEW, 0)
     extracted = sum(counts.values())
@@ -54,7 +58,7 @@ def summary(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
     acct = gmail.get_account(db, org)
     integ = ts.get_integration(db, org)
     h = ts.health(db, org)
-    acts = db.scalars(select(ActivityLog).where(ActivityLog.org_id == org).order_by(ActivityLog.created_at.desc()).limit(15)).all()
+    acts = db.scalars(select(ActivityLog).where(ActivityLog.org_id == org, ActivityLog.created_at >= start).order_by(ActivityLog.created_at.desc()).limit(15)).all()
     return {"kpis": kpis,
             "posting_success_rate": (posted / attempted) if attempted else None,
             "exception_rate": ((review + failed) / extracted) if extracted else None,

@@ -205,3 +205,19 @@ def test_erase_all_load_data_keeps_live_loads_unless_removed(org, mock_ts):
     nxt = _posted(org, "m3", "REF-N")  # new loads keep counting up
     with session_scope() as db:
         assert db.get(Load, nxt).internal_load_id == "LD-000003"
+
+
+def test_full_erase_resets_dashboard_and_partial_erase_does_not(org, mock_ts):
+    from app.services import erase
+    from app.services.rules import get_rules
+    a = _posted(org, "m1", "REF-1")
+    b = _posted(org, "m2", "REF-2")
+    orch.delete_posted(org["org_id"], a, "1", "", "tester")
+    orch.delete_posted(org["org_id"], b, "1", "", "tester")
+    out = erase.erase_all(org["org_id"], remove_live=False, actor="tester", only=[a])
+    assert out["loads_erased"] == 1 and status_of(b) == S.IGNORED
+    with session_scope() as db:
+        assert get_rules(db, org["org_id"])["dashboard_since"] is None
+    erase.erase_all(org["org_id"], remove_live=False, actor="tester")
+    with session_scope() as db:
+        assert get_rules(db, org["org_id"])["dashboard_since"] is not None
