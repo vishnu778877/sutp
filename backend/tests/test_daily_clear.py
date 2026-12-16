@@ -1,0 +1,152 @@
+"""End-of-day clear: loads live on Truckstop are removed once a day at the set local time (default 3:30 PM Arizona)."""
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from sqlalchemy import select
+from app.db import session_scope
+from app.fields import LoadStatus as S
+from app.models import AutomationRule, BackgroundJob, TruckstopPostedLoad
+from app.services import daily_clear
+from app.services.rules import save_rules
+from app.services.truckstop.client import TruckstopRejected
+from app.worker import handle_job
+from .helpers import *  # noqa
+
+AZ = ZoneInfo("America/Phoenix")
+
+
+def _az(day, hh, mm):
+    return datetime(2026, 12, day, hh, mm, tzinfo=AZ).astimezone(timezone.utc)
+
+
+def _posted(org, mid="m1", ref="REF123"):
+    body = body_for_complete().replace("REF123", ref)
+    m = add_message(org, body, subject=f"Load {ref}", thread=mid, mid=mid)
+    fields = complete_fields(body)
+    fields["customer_load_reference"] = [cand(ref, ref)]
+    (lid,) = run_pipeline(org, m, FakeLLM(extraction={"loads": [{"fields": fields}]}))
+    assert status_of(lid) == S.POSTED_SUCCESSFULLY
+    return lid
+
+
+def _set_posted_at(lid, when):
+    with session_scope() as db:
+        db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == lid)).posted_at = when
+
+
+def _enable(org, **kw):
+    with session_scope() as db:
+        save_rules(db, org["org_id"], {"daily_clear": {"enabled": True, **kw}})
+
+
+def _tick(now):
+    with session_scope() as db:
+        return daily_clear.schedule_due(db, now)
+
+
+def _run_clear_jobs():
+    with session_scope() as db:
+        ids = [j.id for j in db.scalars(select(BackgroundJob).where(BackgroundJob.job_type == "clear_posted",
+                                                                    BackgroundJob.status == "PENDING"))]
+    for jid in ids:
+        with session_scope() as db:
+            job = db.get(BackgroundJob, jid)
+            handle_job(db, job)
+            job.status = "DONE"
+    return len(ids)
+
+
+def test_cutoff_is_the_latest_330_pm_arizona():
+    cfg = dict(daily_clear.DEFAULTS)
+    assert daily_clear.latest_cutoff(cfg, _az(16, 15, 29)) == _az(15, 15, 30)
+    assert daily_clear.latest_cutoff(cfg, _az(16, 15, 30)) == _az(16, 15, 30)
+    assert daily_clear.latest_cutoff(cfg, _az(16, 23, 0)) == _az(16, 15, 30)
+
+
+def test_off_by_default_nothing_removed(org, mock_ts):
+    lid = _posted(org)
+    _set_posted_at(lid, _az(16, 9, 0))
+    assert _tick(_az(16, 16, 0)) == 0 and _tick(_az(17, 16, 0)) == 0
+    assert status_of(lid) == S.POSTED_SUCCESSFULLY and mock_ts.deleted == []
+
+
+def test_turning_on_waits_for_the_next_cutoff_then_clears_once(org, mock_ts):
+    early = _posted(org, "m1", "REF1")
+    _set_posted_at(early, _az(16, 9, 0))
+    _enable(org)
+    assert _tick(_az(16, 10, 0)) == 0  # switched on mid-morning: the board is not wiped right away
+    assert _tick(_az(16, 15, 0)) == 0  # before 3:30
+    late = _posted(org, "m2", "REF2")
+    _set_posted_at(late, _az(16, 15, 45))  # posted after the cutoff (the tick runs at 15:40 below)
+    assert _tick(_az(16, 15, 40)) == 1
+    assert _tick(_az(16, 15, 41)) == 0  # once a day
+    assert _run_clear_jobs() == 1
+    assert status_of(early) == S.IGNORED and mock_ts.delete_reasons == ["1"]  # Expired
+    assert status_of(late) == S.POSTED_SUCCESSFULLY  # stays up until the next day's clear
+    assert _tick(_az(17, 15, 30)) == 1 and _run_clear_jobs() == 1
+    assert status_of(late) == S.IGNORED
+
+
+def test_catches_up_after_downtime_and_settings_save_cannot_reset_it(org, mock_ts):
+    _enable(org)
+    _tick(_az(15, 16, 0))
+    lid = _posted(org)
+    _set_posted_at(lid, _az(16, 9, 0))
+    assert _tick(_az(17, 8, 0)) == 1  # worker was down at 3:30 yesterday: catches up when it is back
+    assert _run_clear_jobs() == 1 and status_of(lid) == S.IGNORED
+
+
+def test_already_removed_on_truckstop_is_recorded_without_error(org, mock_ts):
+    lid = _posted(org)
+    _set_posted_at(lid, _az(16, 9, 0))
+    _enable(org)
+    _tick(_az(15, 16, 0))
+
+    def gone(guid, reason, comment=""):
+        raise TruckstopRejected("not found", status=404)
+    mock_ts.delete_load = gone
+    assert _tick(_az(16, 15, 30)) == 1 and _run_clear_jobs() == 1
+    assert status_of(lid) == S.IGNORED
+    with session_scope() as db:
+        assert db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == lid)).deleted_at is not None
+
+
+def test_cleared_load_sent_again_posts_fresh(org, mock_ts):
+    lid = _posted(org, "m1", "REF9")
+    _set_posted_at(lid, _az(16, 9, 0))
+    _enable(org)
+    _tick(_az(15, 16, 0))
+    _tick(_az(16, 15, 30))
+    _run_clear_jobs()
+    again = _posted(org, "m2", "REF9")  # asserts POSTED_SUCCESSFULLY: not treated as a duplicate
+    assert again != lid
+
+
+def test_rules_api_validates_and_keeps_scheduler_state():
+    from fastapi.testclient import TestClient
+    from app.api import deps
+    from app.main import app
+    deps._hits.clear()
+    c = TestClient(app)
+    r = c.post("/api/auth/register", json={"email": "dc@acme.example.com", "password": "correct-horse-battery",
+                                           "full_name": "A", "organization_name": "Acme"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    h = {"Authorization": f"Bearer {d['access_token']}"}
+    assert c.get("/api/rules", headers=h).json()["daily_clear"] == {"enabled": False, "time": "15:30",
+                                                                     "timezone": "America/Phoenix"}
+    assert c.put("/api/rules", json={"daily_clear": {"enabled": True, "time": "25:00"}}, headers=h).status_code == 422
+    assert c.put("/api/rules", json={"daily_clear": {"enabled": True, "timezone": "Mars/Base"}}, headers=h).status_code == 422
+    org_id = d.get("organization", {}).get("id") or c.get("/api/auth/me", headers=h).json()["organization"]["id"]
+    with session_scope() as db:
+        save_rules(db, org_id, {"daily_clear_last_cutoff": "2026-12-16T22:30:00+00:00"})
+    # the page sends back the whole rules object, with a stale state value: it must not reset the scheduler's state
+    r = c.put("/api/rules", json={"daily_clear": {"enabled": True, "time": "15:30"}, "daily_clear_last_cutoff": None}, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["daily_clear"]["enabled"] is True
+    assert r.json()["daily_clear_last_cutoff"] == "2026-12-16T22:30:00+00:00"
+
+
+def test_settings_validation():
+    assert daily_clear.valid_settings({"time": "15:30", "timezone": "America/Phoenix"}) is None
+    assert daily_clear.valid_settings({"time": "3:30pm"})
+    assert daily_clear.valid_settings({"timezone": "Mars/Base"})

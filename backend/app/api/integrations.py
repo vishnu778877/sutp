@@ -539,7 +539,8 @@ def rules_get(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
 def rules_put(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     from ..services.rules import DEFAULT_RULES
     from ..fields import FIELD_KEYS
-    body = {k: v for k, v in body.items() if k not in ("policy", "processing")}  # saved only via /api/policy, /api/processing
+    # policy/processing are saved only via /api/policy, /api/processing; the clear's state only by the scheduler
+    body = {k: v for k, v in body.items() if k not in ("policy", "processing", "daily_clear_last_cutoff")}
     bad = set(body) - set(DEFAULT_RULES)
     if bad:
         raise HTTPException(422, f"unknown rule keys: {sorted(bad)}")
@@ -549,6 +550,13 @@ def rules_put(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(g
     mc = body.get("min_confidence")
     if mc is not None and not (isinstance(mc, (int, float)) and 0 <= mc <= 1):
         raise HTTPException(422, "min_confidence must be between 0 and 1")
+    if "daily_clear" in body:
+        from ..services import daily_clear
+        dc = {**daily_clear.DEFAULTS, **(body["daily_clear"] if isinstance(body["daily_clear"], dict) else {})}
+        problem = daily_clear.valid_settings(body["daily_clear"]) or daily_clear.valid_settings(dc)
+        if problem:
+            raise HTTPException(422, problem)
+        body["daily_clear"] = {k: dc[k] for k in daily_clear.DEFAULTS} | {"enabled": bool(dc["enabled"])}
     out = save_rules(db, ctx.org_id, body)
     log_activity(db, ctx.org_id, "rules_updated", "rules", None, "Automation rules updated", actor=ctx.user.email,
                  meta={"auto_posting_enabled": out["auto_posting_enabled"]})

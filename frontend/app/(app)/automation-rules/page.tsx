@@ -89,6 +89,41 @@ export default function RulesPage() {
           </div>
         </Card>
 
+        <Card title="End-of-day clear">
+          {(() => {
+            const dc = r.daily_clear ?? { enabled: false, time: "15:30", timezone: "America/Phoenix" };
+            const setDc = (p: Partial<typeof dc>) => set({ daily_clear: { ...dc, ...p } });
+            const zones: [string, string][] = [["America/Phoenix", "Arizona (no daylight saving)"], ["America/Los_Angeles", "Pacific"],
+              ["America/Denver", "Mountain"], ["America/Chicago", "Central"], ["America/New_York", "Eastern"]];
+            const zoneName = zones.find(([z]) => z === dc.timezone)?.[1] ?? dc.timezone;
+            const [h, m] = dc.time.split(":").map(Number);
+            const timeLabel = `${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+            const last = r.daily_clear_last_cutoff
+              ? new Date(r.daily_clear_last_cutoff).toLocaleString("en-US", { timeZone: dc.timezone, dateStyle: "medium", timeStyle: "short" })
+              : null;
+            return (
+              <div className="space-y-4">
+                <Toggle disabled={dis} checked={dc.enabled} onChange={(v) => setDc({ enabled: v })}
+                  label={`Remove all loads from Truckstop every day at ${timeLabel} (${zoneName})`}
+                  description={`Every load still live on Truckstop that was posted before ${timeLabel} is deleted from Truckstop (reason: Expired). The loads stay in this app, marked deleted, so they can still be searched. Loads posted after ${timeLabel} stay up until the next day's clear. If a customer sends a cleared load again, it posts fresh.`} />
+                <div className="flex flex-wrap gap-4">
+                  <Field label="Time" htmlFor="dct">
+                    <Input id="dct" type="time" className="max-w-[10rem]" disabled={dis || !dc.enabled} value={dc.time}
+                      onChange={(e) => e.target.value && setDc({ time: e.target.value })} />
+                  </Field>
+                  <Field label="Time zone" htmlFor="dcz">
+                    <select id="dcz" className="rounded-md border border-slate-300 px-3 py-2 text-sm" disabled={dis || !dc.enabled}
+                      value={dc.timezone} onChange={(e) => setDc({ timezone: e.target.value })}>
+                      {zones.map(([z, label]) => <option key={z} value={z}>{label}</option>)}
+                    </select>
+                  </Field>
+                </div>
+                {dc.enabled && <p className="text-xs text-slate-500">{last ? `Last clear: ${last}. ` : ""}Each clear is listed in Activity.</p>}
+              </div>
+            );
+          })()}
+        </Card>
+
         <Card title="Duplicate detection">
           <div className="space-y-4">
             <Toggle disabled={dis} checked={r.duplicate_detection.enabled} onChange={(v) => set({ duplicate_detection: { ...r.duplicate_detection, enabled: v } })} label="Detect duplicate loads" description="Prevents the same load from being posted twice." />

@@ -28,6 +28,9 @@ DEFAULT_RULES = {
     "policy": POLICY_DEFAULTS,  # Posting Policy module (app/policy): edited through /api/policy, not /api/rules
     "notify_in_app": {"posted": True, "review": True, "failed": True, "integration": True, "duplicate": True},
     "notify_email": {"enabled": False, "recipients": []},
+    # End-of-day clear (services/daily_clear.py): every load live on Truckstop is removed daily at this local time
+    "daily_clear": {"enabled": False, "time": "15:30", "timezone": "America/Phoenix"},
+    "daily_clear_last_cutoff": None,  # state written by the scheduler only, never by the settings page
 }
 
 

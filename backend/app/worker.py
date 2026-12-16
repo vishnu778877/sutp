@@ -72,6 +72,10 @@ def handle_job(db, job) -> None:
         load = db.get(Load, p["load_id"])
         if load:
             orch.apply_rate_change(load.org_id, load.id, float(p["rate"]), p.get("from_load") or "a later email")
+    elif t == "clear_posted":
+        db.commit()
+        from .services import daily_clear
+        daily_clear.clear_one(job.org_id, p["load_id"])
     elif t == "post_load":
         db.commit()
         from .models import Load
@@ -131,6 +135,9 @@ def _dead_letter(db, job, err) -> None:
             notify(db, msg.org_id, "failed", "Email processing failed", f"'{msg.subject[:80]}': {err}"[:500],
                    dedupe_key=f"msgfail:{msg.id}")
             log_activity(db, msg.org_id, "email_failed", "email", str(msg.id), f"processing failed: {err}"[:500])
+    elif job.job_type == "clear_posted" and job.org_id is not None:
+        from .services import daily_clear
+        daily_clear.failed(db, job.org_id, job.payload["load_id"], err)
 
 
 def scheduler_tick() -> None:
@@ -139,6 +146,9 @@ def scheduler_tick() -> None:
         orch.sweep_ready_loads(db)
         orch.recover_stuck_posts(db)
         jobs.recover_stale(db)
+    with session_scope() as db:
+        from .services import daily_clear
+        daily_clear.schedule_due(db)
 
 
 def main() -> None:
