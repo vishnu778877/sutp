@@ -17,8 +17,8 @@ from .customers import DEFAULT_CUTOFF, match_customer, next_available
 
 SOURCE_PROFILE = "customer_profile"
 SOURCE_RULE = "policy_rule"
+# equipment requirements (tarps, straps, load bars...) differ from load to load: they come only from the email
 PROFILE_FIELDS = (("equipment_type", "default_equipment_type"),
-                  ("equipment_requirements", "default_equipment_requirements"),
                   ("commodity", "default_commodity"),
                   ("weight", "default_weight_lbs"))
 INT_FIELDS = {"truck_quantity", "pallet_count", "piece_count"}

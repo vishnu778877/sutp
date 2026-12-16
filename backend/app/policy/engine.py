@@ -137,12 +137,19 @@ def _round(v: float, mode: str, to: float) -> float:
     return round(q * to, 2)
 
 
-def carrier_rate(customer_rate: float | None, matched: list[dict]) -> tuple[float | None, list[str]]:
+def carrier_rate(customer_rate: float | None, matched: list[dict], margin_pct: float | None = None,
+                 customer: str = "customer") -> tuple[float | None, list[str]]:
+    """margin_pct (set on the customer's profile) replaces the rate rules' own changes; their rounding still applies."""
     if customer_rate is None:
         return None, []
     r, steps, rounded = float(customer_rate), [], False
+    if margin_pct is not None:
+        r = r * (1 - float(margin_pct) / 100)
+        steps.append(f"{customer} margin {float(margin_pct):g}%: minus {float(margin_pct):g}% → ${r:,.2f}")
     for rule in matched:
         for a in rule.get("actions") or []:
+            if a["type"] == "rate" and margin_pct is not None:
+                continue
             if a["type"] == "rate":
                 v, op = float(a["value"]), a["op"]
                 r = {"minus_pct": r * (1 - v / 100), "plus_pct": r * (1 + v / 100), "minus_amount": r - v,

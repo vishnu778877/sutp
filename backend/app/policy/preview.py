@@ -22,7 +22,12 @@ def simulate(db: Session, load: Load, rules: list[dict]) -> dict:
                                 mapping_cfg=mapping_cfg, post_as_user_id=integ.post_as_user_id if integ else None)
     public, changes = public_payload(load, flat, internal, matched) if internal is not None else (None, [])
     cust = flat.get("all_in_rate") if flat.get("all_in_rate") is not None else flat.get("rate")
-    carrier, steps = engine.carrier_rate(cust, matched)
+    prof = load.customer_profile
+    if prof is not None and prof.post_without_rate:
+        carrier, steps = None, [f"{prof.name}: posted without a rate (bids / RFQs)"]
+    else:
+        carrier, steps = engine.carrier_rate(cust, matched, prof.margin_pct if prof is not None else None,
+                                             prof.name if prof is not None else "customer")
     stopped = any(r.get("stop") for r in matched)
     return {"matched": [{"id": r["id"], "name": r["name"]} for r in matched],
             "would_fill": [{"field": f, "value": v, "rule": r["name"]} for f, v, r in engine.fills(matched, ctx)],

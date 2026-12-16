@@ -147,6 +147,8 @@ class CustomerIn(BaseModel):
     pickup_cutoff: str | None = Field(default=None, max_length=10)
     operational_instructions: str | None = None
     carrier_notes: str | None = None
+    margin_pct: float | None = None
+    post_without_rate: bool | None = None
 
 
 def _normalized(body: CustomerIn) -> dict:
@@ -155,7 +157,9 @@ def _normalized(body: CustomerIn) -> dict:
     except ValueError as e:
         raise HTTPException(422, str(e))
     if data.get("same_day_pickup") is None:
-        data.pop("same_day_pickup", None)  # the column is NOT NULL: absent/null means "leave as is"
+        data.pop("same_day_pickup", None)
+    if "post_without_rate" in data and body.post_without_rate is None:
+        data.pop("post_without_rate")  # the column is NOT NULL: absent/null means "leave as is"
     return data
 
 

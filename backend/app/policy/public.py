@@ -42,16 +42,21 @@ def scrub(text: str | None, terms: list[str]) -> tuple[str, list[str]]:
     return s, sorted(set(removed))
 
 
-def to_public(payload: dict, flat: dict, matched: list[dict], *, terms: list[str], carrier_notes: str | None = None
+def to_public(payload: dict, flat: dict, matched: list[dict], *, terms: list[str], carrier_notes: str | None = None,
+              margin_pct: float | None = None, without_rate: bool = False, customer: str = "customer"
               ) -> tuple[dict, list[str]]:
-    """Returns (public payload, plain-English list of what changed). Never mutates the input."""
+    """Returns (public payload, plain-English list of what changed). Never mutates the input.
+    without_rate: the customer's loads are bids / RFQs, posted with no rate (the customer rate stays in our records)."""
     p, changes = copy.deepcopy(payload), []
     show, rule_notes = engine.public_state(matched)
 
     rate = (p.get("rateAttributes") or {}).get("postedAllInRate") or {}
-    if rate.get("amount") is not None:
+    if without_rate:
+        if p.pop("rateAttributes", None) is not None:
+            changes.append(f"Rate: not posted ({customer} loads are posted without a rate: bids / RFQs)")
+    elif rate.get("amount") is not None:
         cust = float(rate["amount"])
-        new, steps = engine.carrier_rate(cust, matched)
+        new, steps = engine.carrier_rate(cust, matched, margin_pct, customer)
         rate["amount"] = new
         if steps:
             changes.append(f"Rate: customer ${cust:,.2f} -> carrier ${new:,.2f} (" + "; ".join(steps) + ")")

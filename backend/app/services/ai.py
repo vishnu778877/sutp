@@ -85,6 +85,10 @@ Rules:
 - Statements that apply to ALL loads of the email (e.g. "**** MUST HAVE TARPS - FLAT BED TRUCKS ****", "ALL LOADS REQUIRE
   TARPS", "We only load Flat Beds") belong to EVERY load: give each load that equipment_type / requirement, citing that sentence,
   unless the load's own line says otherwise.
+- equipment_requirements: what THIS load needs on the truck: tarps (any size: "4' tarps", "lumber tarps", "smoke tarps"),
+  straps, chains, binders, load bars, coil racks, edge protectors, dunnage, hazmat, team drivers, expedited, pallet exchange.
+  Copy the shorthand exactly as written ("T", "TRPS", "W/T", "FT", "8 STRAPS"); "FT" / "F/T" / "FB-T" in the equipment
+  means a flatbed WITH tarps (equipment_type = the trailer, requirement = tarps).
 - pickup_date: copy relative dates as written ("today", "tomorrow", "Ready" / "Ready now" = ready to load now, "week of the
   14th"); they are resolved against the email date. Never invent a date that is not written.
 - Pickup = origin, delivery = destination. Quoted/forwarded earlier messages still count as sources but prefer the newest message's values.

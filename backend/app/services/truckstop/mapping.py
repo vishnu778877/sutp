@@ -25,7 +25,12 @@ DEFAULT_MAPPING = {
     "dimension_unit": "feet",  # values are sent as-is in this unit; docs do not state units - confirm
     "default_currency": "USD",
     "send_load_label": True,
-    "option_keywords": {"hazmat": 2, "tarp": 1, "tarped": 1, "team": 5, "expedited": 11, "pallet exchange": 3},
+    # Truckstop's equipment options (reference table: 1 T Tarp, 2 Z Hazmat, 3 X Pallet Exchange, 5 2 Team, 11 ! Expedited).
+    # A keyword also matches its plural / -ed / -ing form ("tarps", "tarped", "tarping"); "no tarps" does not count.
+    "option_keywords": {"tarp": 1, "trp": 1, "hazmat": 2, "haz mat": 2, "haz-mat": 2, "haz": 2, "hazardous": 2,
+                        "team": 5, "team driver": 5, "expedite": 11, "expedited": 11, "hot load": 11,
+                        "pallet exchange": 3, "pallets exchange": 3, "pallet xchange": 3, "pallet xchg": 3,
+                        "pallet exch": 3, "exchange pallet": 3},
 }
 
 def truckstop_load_number(org_id, internal_load_id: str) -> str:
@@ -165,6 +170,9 @@ def map_equipment(text: str | None, mapping: dict) -> int | None:
     hit = _map_single(t, syn)
     if hit is not None:
         return hit
+    coded, _ = code_options(text)  # 'FT' = Flatbed with Tarp, 'VZ' = Van hazmat
+    if coded is not None:
+        return coded
     # ocean-container codes from drayage emails: "1X40HQ", "40HC", "20GP", "45' HQ"
     if _CONTAINER_CODE.search(t):
         return syn.get("container", 8)
@@ -206,14 +214,43 @@ def map_commodity(text: str | None, mapping: dict) -> int | None:
     return None
 
 
+OPTION_CODES = {"T": 1, "Z": 2, "X": 3, "2": 5, "!": 11}  # Truckstop's option codes, as load boards write them
+_CODE_LIST = re.compile(r"[TZX2!](?:[\s,/+&]*[TZX2!])*")
+
+
+def code_options(text: str | None) -> tuple[int | None, list[int]]:
+    """Load-board shorthand: a trailer code followed by option codes, e.g. 'FT' = Flatbed + Tarp, 'VZ' = Van + Hazmat,
+    'F2' = Flatbed + Team, 'SDT' = Step Deck + Tarp. Only the whole field counts, and an official equipment code always
+    wins (so 'SD' stays Step Deck). Returns (equipmentTypeId or None, option ids)."""
+    from .reference import EQUIPMENT_TYPES
+    t = (text or "").strip().upper()
+    codes = {c: i for i, c, _ in EQUIPMENT_TYPES}
+    if not t or t in codes:
+        return None, []
+    m = re.fullmatch(r"([A-Z]{1,4})([TZX2!]{1,3})", t)
+    if not m or m.group(1) not in codes:
+        return None, []
+    return codes[m.group(1)], list(dict.fromkeys(OPTION_CODES[c] for c in m.group(2)))
+
+
 def map_options(*texts: str | None, mapping: dict) -> list[int]:
     blob = " ".join(_clean(t) for t in texts if t)
     ids = []
     for kw, oid in mapping["option_keywords"].items():
-        # a keyword counts unless negated right before it ("no tarp needed", "not hazmat", "without team")
-        if re.search(rf"(?<!\bno )(?<!\bnot )(?<!\bwithout )(?<!\bnon )(?<!\bnon-)\b{re.escape(kw)}\b", blob) and oid not in ids:
+        # a keyword counts (also as "tarps", "tarped", "tarping") unless negated right before it ("no tarps needed",
+        # "not hazmat", "without team")
+        if oid not in ids and re.search(rf"(?<!\bno )(?<!\bnot )(?<!\bwithout )(?<!\bnon )(?<!\bnon-)\b{re.escape(kw)}"
+                                        rf"(?:s|es|d|ed|ing)?\b", blob):
             ids.append(oid)
     return ids
+
+
+def requirement_codes(text: str | None) -> list[int]:
+    """An equipment-requirements field that is only option codes ('T', 'T, Z', 'TZ') -> those options."""
+    t = (text or "").strip().upper()
+    if not t or not _CODE_LIST.fullmatch(t):
+        return []
+    return list(dict.fromkeys(OPTION_CODES[c] for c in t if c in OPTION_CODES))
 
 
 COUNTRY_CODES = {"US": "USA", "USA": "USA", "CA": "CAN", "CAN": "CAN", "MX": "MEX", "MEX": "MEX"}
@@ -297,7 +334,11 @@ def build_payload(flat: dict, *, internal_load_id: str, mapping_cfg: dict | None
         stops.append(stop)
 
     eq_attr: dict[str, Any] = {"equipmentTypeId": eq_id, "transportationModeId": m["transportation_mode_id"]}
-    opts = map_options(flat.get("equipment_requirements"), flat.get("special_instructions"), mapping=m)
+    opts = map_options(flat.get("equipment_type"), flat.get("equipment_requirements"), flat.get("special_instructions"),
+                       mapping=m)
+    for extra in code_options(flat.get("equipment_type"))[1] + requirement_codes(flat.get("equipment_requirements")):
+        if extra not in opts:
+            opts.append(extra)
     if opts:
         eq_attr["equipmentOptions"] = opts
     if flat.get("equipment_requirements"):

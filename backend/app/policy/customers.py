@@ -16,7 +16,7 @@ from ..models import CustomerProfile
 
 EDITABLE = ("name", "is_active", "sender_emails", "email_domains", "aliases", "default_equipment_type",
             "default_equipment_requirements", "default_commodity", "default_weight_lbs", "same_day_pickup",
-            "pickup_cutoff", "operational_instructions", "carrier_notes")
+            "pickup_cutoff", "operational_instructions", "carrier_notes", "margin_pct", "post_without_rate")
 DEFAULT_CUTOFF = "12:00"
 
 
@@ -84,6 +84,12 @@ def normalize(data: dict) -> dict:
                 if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
                     raise ValueError("Pickup cutoff must be a time like 12:00 (24-hour).")
                 v = f"{int(m.group(1)):02d}:{m.group(2)}"
+        elif k == "margin_pct":
+            if v is not None and not (0 <= float(v) < 100):
+                raise ValueError("Margin % must be between 0 and 99.")
+            v = None if v is None else round(float(v), 2)
+        elif k == "post_without_rate":
+            v = bool(v)
         elif k == "default_weight_lbs":
             if v is not None and not (0 < v <= 200000):
                 raise ValueError("Default weight must be between 1 and 200,000 lbs.")

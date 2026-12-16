@@ -61,7 +61,10 @@ def public_payload(load, flat: dict, payload: dict, matched: list[dict] | None) 
     profile = load.customer_profile
     sender = load.message.sender if load.message is not None else None
     return to_public(payload, flat, matched, terms=private_terms(profile, sender, flat),
-                     carrier_notes=profile.carrier_notes if profile is not None else None)
+                     carrier_notes=profile.carrier_notes if profile is not None else None,
+                     margin_pct=profile.margin_pct if profile is not None else None,
+                     without_rate=bool(profile.post_without_rate) if profile is not None else False,
+                     customer=profile.name if profile is not None else "customer")
 
 
 def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_user_id: str | None = None,

@@ -15,7 +15,7 @@ type Draft = Omit<CustomerProfile, "id" | "updated_by" | "updated_at" | "created
 const EMPTY: Draft = {
   name: "", is_active: true, sender_emails: [], email_domains: [], aliases: [], default_equipment_type: "",
   default_equipment_requirements: "", default_commodity: "", default_weight_lbs: null, same_day_pickup: false,
-  pickup_cutoff: "12:00", operational_instructions: "", carrier_notes: "",
+  pickup_cutoff: "12:00", operational_instructions: "", carrier_notes: "", margin_pct: null, post_without_rate: false,
 };
 
 const fmtCutoff = (t: string | null) => {
@@ -73,6 +73,8 @@ export default function CustomersPage() {
                       {!c.is_active && <Badge tone="gray">inactive</Badge>}
                       {c.default_equipment_type && <Badge tone="purple">{c.default_equipment_type}</Badge>}
                       {c.default_weight_lbs != null && <Badge tone="gray">{c.default_weight_lbs.toLocaleString()} lbs</Badge>}
+                      {c.post_without_rate ? <Badge tone="amber">posted without rate</Badge>
+                        : c.margin_pct != null && <Badge tone="blue">margin {c.margin_pct}%</Badge>}
                       {c.same_day_pickup && <Badge tone="green">same-day pickup until {fmtCutoff(c.pickup_cutoff)} ET</Badge>}
                       <span className="text-xs text-slate-500">{c.load_count ?? 0} load(s)</span>
                     </div>
@@ -85,7 +87,7 @@ export default function CustomersPage() {
                   </div>
                   {canWrite && (
                     <div className="flex gap-2">
-                      <Button variant="secondary" size="sm" onClick={() => setEdit({ id: c.id, name: c.name, is_active: c.is_active, sender_emails: c.sender_emails, email_domains: c.email_domains, aliases: c.aliases, default_equipment_type: c.default_equipment_type ?? "", default_equipment_requirements: c.default_equipment_requirements ?? "", default_commodity: c.default_commodity ?? "", default_weight_lbs: c.default_weight_lbs, same_day_pickup: c.same_day_pickup, pickup_cutoff: c.pickup_cutoff ?? "12:00", operational_instructions: c.operational_instructions ?? "", carrier_notes: c.carrier_notes ?? "" })}>Edit</Button>
+                      <Button variant="secondary" size="sm" onClick={() => setEdit({ id: c.id, name: c.name, is_active: c.is_active, sender_emails: c.sender_emails, email_domains: c.email_domains, aliases: c.aliases, default_equipment_type: c.default_equipment_type ?? "", default_equipment_requirements: c.default_equipment_requirements ?? "", default_commodity: c.default_commodity ?? "", default_weight_lbs: c.default_weight_lbs, same_day_pickup: c.same_day_pickup, pickup_cutoff: c.pickup_cutoff ?? "12:00", operational_instructions: c.operational_instructions ?? "", carrier_notes: c.carrier_notes ?? "", margin_pct: c.margin_pct ?? null, post_without_rate: !!c.post_without_rate })}>Edit</Button>
                       <Button variant="ghost" size="sm" onClick={() => setDel(c)}>Delete</Button>
                     </div>
                   )}
@@ -116,8 +118,20 @@ export default function CustomersPage() {
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Default equipment" htmlFor="c-eq"><Input id="c-eq" value={edit.default_equipment_type ?? ""} onChange={(e) => set({ default_equipment_type: e.target.value })} placeholder="Flatbed" /></Field>
                 <Field label="Default commodity" htmlFor="c-com"><Input id="c-com" value={edit.default_commodity ?? ""} onChange={(e) => set({ default_commodity: e.target.value })} placeholder="Steel coils" /></Field>
-                <Field label="Equipment requirements" htmlFor="c-req"><Input id="c-req" value={edit.default_equipment_requirements ?? ""} onChange={(e) => set({ default_equipment_requirements: e.target.value })} placeholder="Tarps, 8 straps" /></Field>
                 <Field label="Default weight (lbs)" htmlFor="c-wt"><Input id="c-wt" type="number" min={1} max={200000} value={edit.default_weight_lbs ?? ""} onChange={(e) => set({ default_weight_lbs: e.target.value === "" ? null : Math.round(Number(e.target.value)) })} placeholder="48000" /></Field>
+              </div>
+            </fieldset>
+            <fieldset className="rounded-md border border-slate-200 p-3">
+              <legend className="px-1 text-sm font-medium text-slate-700">Rate on Truckstop</legend>
+              <div className="grid items-start gap-3 sm:grid-cols-2">
+                <Field label="Margin %" htmlFor="c-margin" hint={edit.margin_pct != null
+                  ? `Carrier rate = customer rate minus ${edit.margin_pct}% (e.g. $2,700 → $${(2700 * (1 - edit.margin_pct / 100)).toLocaleString(undefined, { maximumFractionDigits: 0 })})`
+                  : "Empty: the general rate rule on the Posting Policy page is used."}>
+                  <Input id="c-margin" type="number" min={0} max={99} step={0.5} disabled={edit.post_without_rate} value={edit.margin_pct ?? ""}
+                    onChange={(e) => set({ margin_pct: e.target.value === "" ? null : Number(e.target.value) })} placeholder="5" />
+                </Field>
+                <Toggle checked={edit.post_without_rate} onChange={(v) => set({ post_without_rate: v })} label="Post without a rate"
+                  description="For bids and RFQs: loads are posted with no rate. The customer's rate is still kept in the tool." />
               </div>
             </fieldset>
             <fieldset className="rounded-md border border-slate-200 p-3">

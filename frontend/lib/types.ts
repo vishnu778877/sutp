@@ -163,6 +163,7 @@ export interface CustomerProfile {
   default_equipment_type: string | null; default_equipment_requirements: string | null; default_commodity: string | null;
   default_weight_lbs: number | null; same_day_pickup: boolean; pickup_cutoff: string | null;
   operational_instructions: string | null; carrier_notes: string | null;
+  margin_pct: number | null; post_without_rate: boolean;
   updated_by: string | null; updated_at: string | null; created_at: string | null; load_count?: number; rules?: string[];
 }
 export interface LoadPolicyView {

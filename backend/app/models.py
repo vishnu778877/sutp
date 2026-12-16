@@ -1,7 +1,7 @@
 """SQLAlchemy models. Every tenant table carries org_id; every query must filter on it."""
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import (Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
+from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text,
                         UniqueConstraint, BigInteger, text)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -436,6 +436,9 @@ class CustomerProfile(Base, TimestampMixin):
     pickup_cutoff: Mapped[str | None] = mapped_column(String(5), nullable=True)  # "HH:MM"; empty = 12:00
     operational_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)  # internal only
     carrier_notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # added to the public posting note
+    # carrier rate = customer rate minus this % (replaces the general rate rules for this customer); None = general rules
+    margin_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    post_without_rate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))  # bids / RFQs
     updated_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
 
 
