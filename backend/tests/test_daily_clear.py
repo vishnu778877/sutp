@@ -133,7 +133,7 @@ def test_rules_api_validates_and_keeps_scheduler_state():
     d = r.json()
     h = {"Authorization": f"Bearer {d['access_token']}"}
     assert c.get("/api/rules", headers=h).json()["daily_clear"] == {"enabled": False, "time": "15:30",
-                                                                     "timezone": "America/Phoenix"}
+                                                                     "timezone": "America/Phoenix", "include_manual": True}
     assert c.put("/api/rules", json={"daily_clear": {"enabled": True, "time": "25:00"}}, headers=h).status_code == 422
     assert c.put("/api/rules", json={"daily_clear": {"enabled": True, "timezone": "Mars/Base"}}, headers=h).status_code == 422
     org_id = d.get("organization", {}).get("id") or c.get("/api/auth/me", headers=h).json()["organization"]["id"]
@@ -221,3 +221,34 @@ def test_full_erase_resets_dashboard_and_partial_erase_does_not(org, mock_ts):
     erase.erase_all(org["org_id"], remove_live=False, actor="tester")
     with session_scope() as db:
         assert get_rules(db, org["org_id"])["dashboard_since"] is not None
+
+
+def test_loads_posted_by_hand_on_truckstop_are_removed_too(org, mock_ts):
+    ours = _posted(org)
+    _set_posted_at(ours, _az(16, 9, 0))
+    posted = {"loadStateDescription": "Posted"}
+    stop = lambda c, st: {"location": {"city": c, "state": st}}
+    mock_ts.loads["hand-early"] = {"loadId": "hand-early", "loadState": posted, "createDateTime": "2026-12-16T16:00:00",
+                                   "loadStops": [stop("Mesa", "AZ"), stop("Reno", "NV")]}  # 9:00 AM Arizona
+    mock_ts.loads["hand-late"] = {"loadId": "hand-late", "loadState": posted, "createDateTime": "2026-12-16T23:00:00"}  # 4 PM
+    mock_ts.loads["hand-expired"] = {"loadId": "hand-expired", "loadState": {"loadStateDescription": "Expired"},
+                                     "createDateTime": "2026-12-16T16:00:00"}
+    _enable(org)
+    _tick(_az(15, 16, 0))
+    assert _tick(_az(16, 15, 30)) == 1
+    with session_scope() as db:
+        job = db.scalar(select(BackgroundJob).where(BackgroundJob.job_type == "clear_manual"))
+        handle_job(db, job)
+    assert "hand-early" in mock_ts.deleted and mock_ts.delete_reasons[-1] == "1"
+    assert "hand-late" not in mock_ts.deleted and "hand-expired" not in mock_ts.deleted
+    assert mock_ts.deleted.count("hand-early") == 1 and len(mock_ts.deleted) == 1  # our own load is left to clear_one
+    _run_clear_jobs()
+    assert status_of(ours) == S.IGNORED
+
+
+def test_manual_removal_can_be_switched_off(org, mock_ts):
+    _enable(org, include_manual=False)
+    _tick(_az(15, 16, 0))
+    _tick(_az(16, 15, 30))
+    with session_scope() as db:
+        assert db.scalar(select(BackgroundJob).where(BackgroundJob.job_type == "clear_manual")) is None

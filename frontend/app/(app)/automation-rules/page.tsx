@@ -91,7 +91,7 @@ export default function RulesPage() {
 
         <Card title="End-of-day clear">
           {(() => {
-            const dc = r.daily_clear ?? { enabled: false, time: "15:30", timezone: "America/Phoenix" };
+            const dc = { include_manual: true, ...(r.daily_clear ?? { enabled: false, time: "15:30", timezone: "America/Phoenix" }) };
             const setDc = (p: Partial<typeof dc>) => set({ daily_clear: { ...dc, ...p } });
             const zones: [string, string][] = [["America/Phoenix", "Arizona (no daylight saving)"], ["America/Los_Angeles", "Pacific"],
               ["America/Denver", "Mountain"], ["America/Chicago", "Central"], ["America/New_York", "Eastern"]];
@@ -118,6 +118,9 @@ export default function RulesPage() {
                     </select>
                   </Field>
                 </div>
+                <Toggle disabled={dis || !dc.enabled} checked={dc.include_manual !== false} onChange={(v) => setDc({ include_manual: v })}
+                  label="Also remove loads posted by hand on Truckstop"
+                  description={`Loads your team posted directly on Truckstop (not through this app) under the same account are removed too, if they were posted before ${timeLabel}.`} />
                 {dc.enabled && <p className="text-xs text-slate-500">{last ? `Last clear: ${last}. ` : ""}Each clear is listed in Activity.</p>}
               </div>
             );

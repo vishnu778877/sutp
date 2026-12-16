@@ -76,6 +76,10 @@ def handle_job(db, job) -> None:
         db.commit()
         from .services import daily_clear
         daily_clear.clear_one(job.org_id, p["load_id"])
+    elif t == "clear_manual":
+        db.commit()
+        from .services import daily_clear
+        daily_clear.clear_manual(job.org_id, p["cutoff"])
     elif t == "erase_loads":
         db.commit()
         from .services import erase

@@ -20,7 +20,8 @@ from .jobs import enqueue
 
 log = logging.getLogger(__name__)
 
-DEFAULTS = {"enabled": False, "time": "15:30", "timezone": "America/Phoenix"}
+# include_manual: also remove loads posted on Truckstop by hand (not through this app) under the same account
+DEFAULTS = {"enabled": False, "time": "15:30", "timezone": "America/Phoenix", "include_manual": True}
 STATE_KEY = "daily_clear_last_cutoff"  # ISO time (UTC) of the last cutoff handled; written only by the scheduler
 REASON = "1"  # Truckstop delete reason code: Expired
 COMMENT = "End-of-day clear"
@@ -76,6 +77,9 @@ def schedule_due(db: Session, now: datetime | None = None) -> int:
             if enqueue(db, "clear_posted", {"load_id": str(load_id), "day": day}, org_id=row.org_id,
                        dedupe_key=f"clear:{load_id}:{day}"):
                 queued += 1
+        if cfg.get("include_manual", True):
+            enqueue(db, "clear_manual", {"cutoff": cut.isoformat(), "day": day}, org_id=row.org_id,
+                    dedupe_key=f"clearmanual:{row.org_id}:{day}", max_attempts=3)
         # tidy the Loads list: ignored and duplicate loads from before the cutoff are archived too (kept, searchable)
         tidied = db.execute(update(Load).where(Load.org_id == row.org_id, Load.archived_at.is_(None),
                                                Load.status.in_([S.IGNORED, S.DUPLICATE_DETECTED]), Load.updated_at < cut)
@@ -114,6 +118,59 @@ def clear_one(org_id, load_id) -> str:
         log_activity(db, org_id, "truckstop_deleted", "load", str(load_id),
                      f"{load.internal_load_id} was already removed on Truckstop (end-of-day clear)", actor=ACTOR)
     return "gone"
+
+
+def _created(item) -> datetime | None:
+    raw = item.get("createDateTime") or item.get("createdDateTime")
+    try:
+        t = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)  # Truckstop sends UTC without an offset
+
+
+def clear_manual(org_id, cutoff_iso: str) -> dict:
+    """Worker job: remove loads posted on Truckstop by hand (they are not in this app) that were created before the
+    cutoff. Loads this app posted are handled by clear_one and skipped here."""
+    from .truckstop import service as ts_service
+    from .truckstop.client import TruckstopError
+    cut = datetime.fromisoformat(cutoff_iso)
+    with session_scope() as db:
+        client = ts_service.get_client(db, org_id)
+        ours = set(db.scalars(select(TruckstopPostedLoad.truckstop_load_id).where(TruckstopPostedLoad.org_id == org_id)))
+    items, page = [], 1
+    while page <= 50:
+        body = client.search_loads(page=page, page_size=100).body or {}
+        items += body.get("data") or []
+        if page >= ((body.get("pagination") or {}).get("totalPages") or 1):
+            break
+        page += 1
+    removed, failed = [], []
+    for it in items:
+        guid = it.get("loadId") or it.get("id")
+        state = (it.get("loadState") or {}).get("loadStateDescription") if isinstance(it.get("loadState"), dict) else it.get("loadState")
+        created = _created(it)
+        if not guid or guid in ours or str(state or "").lower() != "posted" or created is None or created >= cut:
+            continue
+        stops = it.get("loadStops") or [{}]
+        where = lambda s: ", ".join(x for x in ((s.get("location") or {}).get("city"), (s.get("location") or {}).get("state")) if x)
+        label = f"{where(stops[0]) or '?'} to {where(stops[-1]) or '?'}"
+        try:
+            client.delete_load(guid, REASON, COMMENT)
+            removed.append(label)
+        except TruckstopError as e:
+            if e.status != 404:
+                failed.append(f"{label}: {e}")
+    with session_scope() as db:
+        if removed or failed:
+            log_activity(db, org_id, "daily_clear_manual", "organization", str(org_id),
+                         f"End-of-day clear: removed {len(removed)} load(s) posted by hand on Truckstop"
+                         + (f"; {len(failed)} could not be removed" if failed else ""), actor=ACTOR,
+                         meta={"removed": removed[:200], "failed": failed[:50]})
+        if failed:
+            notify(db, org_id, "failed", "End-of-day clear: some hand-posted loads are still on Truckstop",
+                   "; ".join(failed)[:500], dedupe_key=f"clearmanualfail:{cutoff_iso}")
+    return {"removed": len(removed), "failed": len(failed)}
 
 
 def _archive(load_id) -> None:

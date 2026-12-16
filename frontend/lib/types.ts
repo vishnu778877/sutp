@@ -120,7 +120,7 @@ export interface Rules {
   max_post_retries: number;
   notify_in_app: { posted: boolean; review: boolean; failed: boolean; integration: boolean; duplicate: boolean };
   notify_email: { enabled: boolean; recipients: string[] };
-  daily_clear?: { enabled: boolean; time: string; timezone: string };
+  daily_clear?: { enabled: boolean; time: string; timezone: string; include_manual?: boolean };
   daily_clear_last_cutoff?: string | null;
 }
 
