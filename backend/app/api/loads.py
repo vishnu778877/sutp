@@ -43,7 +43,7 @@ def _posted_rate(payload: dict | None) -> float | None:
     return float(amt) if amt is not None else None
 
 
-def list_item(l: Load, posted: dict, issue_counts: dict) -> dict:
+def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | None = None) -> dict:
     p, d = _pickup(l), _delivery(l)
     rate = l.rate.all_in_rate if l.rate and l.rate.all_in_rate is not None else (l.rate.offered_rate if l.rate else None)
     row = posted.get(l.id)
@@ -57,7 +57,7 @@ def list_item(l: Load, posted: dict, issue_counts: dict) -> dict:
             "posted_rate": _posted_rate(row.payload) if row is not None else None,
             "customer_reference": l.customer_load_reference,
             "truckstop_number": ((row.payload or {}).get("loadNumber") if row is not None else None)
-                                or truckstop_load_number(l.org_id, l.internal_load_id),
+                                or truckstop_load_number(l.org_id, l.internal_load_id, mapping_cfg),
             "truckstop_load_id": row.truckstop_load_id if row is not None else None,
             "received_at": (l.message.received_at if l.message else l.created_at), "issue_count": issue_counts.get(l.id, 0)}
 
@@ -73,7 +73,9 @@ def items_for(db: Session, loads: list[Load]) -> list[dict]:
         if l.status in (S.NEEDS_HUMAN_REVIEW, S.DUPLICATE_DETECTED, S.POSTING_FAILED):
             v = orch.latest_validation(db, l)
             counts[l.id] = len([i for i in (v.issues if v else []) if i["severity"] == "error"])
-    return [list_item(l, posted, counts) for l in loads]
+    integ = ts_service.get_integration(db, loads[0].org_id)
+    cfg = integ.mapping_config if integ else None
+    return [list_item(l, posted, counts, cfg) for l in loads]
 
 
 @router.get("/loads/field-schema")

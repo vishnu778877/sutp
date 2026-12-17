@@ -26,6 +26,41 @@ def _posted_load(org, mock_ts):
     return lid
 
 
+def _four_digit(org):
+    from app.models import TruckstopIntegration
+    from app.services.truckstop import service as ts_service
+    with session_scope() as db:
+        integ = ts_service.get_integration(db, org["org_id"])
+        if integ is None:
+            integ = TruckstopIntegration(org_id=org["org_id"], mapping_config={})
+            db.add(integ)
+        integ.mapping_config = {**(integ.mapping_config or {}), "load_number_style": "four_digit"}
+
+
+def test_four_digit_load_numbers():
+    cfg = {"load_number_style": "four_digit"}
+    assert truckstop_load_number("b4b4a926-0000", "LD-002318", cfg) == "2318"
+    assert truckstop_load_number("b4b4a926-0000", "LD-000007", cfg) == "0007"
+    assert truckstop_load_number("b4b4a926-0000", "LD-012345", cfg) == "2345"  # repeats after 9999
+    assert truckstop_load_number("b4b4a926-0000", "LD-002318") == "B4B4-LD-002318"  # default unchanged
+
+
+def test_four_digit_number_is_posted_shown_and_reconciled(org, mock_ts):
+    _four_digit(org)
+    body = body_for_complete()
+    mid = add_message(org, body)
+    mock_ts.script.append("timeout_created")  # created on Truckstop, but we never saw the answer
+    (lid,) = run_pipeline(org, mid, FakeLLM(extraction={"loads": [{"fields": complete_fields(body)}]}))
+    assert status_of(lid) == S.RETRY_PENDING
+    assert orch.post_load(org["org_id"], lid) == S.POSTED_SUCCESSFULLY  # found by its four-digit number
+    assert mock_ts.create_calls == 1
+    sent = next(iter(mock_ts.loads.values()))
+    assert sent["loadNumber"] == "0001"
+    from app.api.loads import items_for
+    with session_scope() as db:
+        assert items_for(db, [db.get(Load, lid)])[0]["truckstop_number"] == "0001"
+
+
 # ---- reconcile failure must not become a tight retry loop ----
 def test_reconcile_failure_parks_the_load_until_its_retry_time(org, mock_ts):
     body = body_for_complete()

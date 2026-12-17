@@ -723,7 +723,8 @@ def reconcile_load(org_id, load_id) -> str:
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id)
         client = ts_service.get_client(db, org_id)
-        number = truckstop_load_number(org_id, load.internal_load_id)
+        integ = ts_service.get_integration(db, org_id)
+        number = truckstop_load_number(org_id, load.internal_load_id, integ.mapping_config if integ else None)
     try:
         found = client.find_load_by_number(number)
     except TruckstopError as e:

@@ -18,6 +18,9 @@ DEFAULT_MAPPING = {
     "commodity_synonyms": DEFAULT_COMMODITY_SYNONYMS,
     # Used only when the load has no commodity text at all. null => commodity mandatory (review).
     "default_commodity_id": None,
+    # The loadNumber carriers see on Truckstop. "prefixed": B4B4-LD-002318 (unique even when organizations share one
+    # Truckstop account). "four_digit": 2318, the last four digits of the load number (repeats after 9999).
+    "load_number_style": "prefixed",
     "transportation_mode_id": 1,  # 1 = TL (Transportation Modes table)
     "stop_type_ids": {"pickup": 1, "delivery": 2},  # docs show 1 and 2 in the example; confirm on your account
     "load_action": {"loadActionId": "4", "loadActionOption": "PostOnly"},  # from the documented example
@@ -33,10 +36,15 @@ DEFAULT_MAPPING = {
                         "pallet exch": 3, "exchange pallet": 3},
 }
 
-def truckstop_load_number(org_id, internal_load_id: str) -> str:
+def truckstop_load_number(org_id, internal_load_id: str, mapping_cfg: dict | None = None) -> str:
     """The `loadNumber` we send to Truckstop, which is also what reconciliation searches for. Internal ids restart at
-    LD-000001 per organization, but organizations (and a fresh database) can share one Truckstop account, so a short
-    organization prefix keeps the number unique there."""
+    LD-000001 per organization, but organizations (and a fresh database) can share one Truckstop account, so by default a
+    short organization prefix keeps the number unique there. With load_number_style "four_digit" the number is just the
+    last four digits (LD-002318 -> 2318), for an organization that has its Truckstop account to itself."""
+    if (mapping_cfg or {}).get("load_number_style") == "four_digit":
+        m = re.search(r"(\d+)$", internal_load_id or "")
+        if m:
+            return f"{int(m.group(1)) % 10000:04d}"
     return f"{str(org_id).replace('-', '')[:4].upper()}-{internal_load_id}"
 
 
