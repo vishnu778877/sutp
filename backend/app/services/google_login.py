@@ -9,7 +9,7 @@ from ..config import email_domain_allowed, get_settings
 from ..models import Organization, OrganizationMember, User, UserSession
 from ..security import create_token, hash_password
 from .activity import log_activity
-from .env_defaults import seed_org_from_env
+from .env_defaults import setup_new_org
 from .gmail import client as gclient
 from .gmail import service as gmail
 
@@ -42,7 +42,7 @@ def complete_login(db: Session, tok: dict, user_agent: str = "") -> str:
         db.add(OrganizationMember(org_id=org.id, user_id=user.id, role="owner"))
         db.flush()  # sessions here run with autoflush off; the membership lookup below must see it
         log_activity(db, org.id, "user_registered", "user", str(user.id), f"Organization created by {email} (Google sign-in)", actor=email)
-        seed_org_from_env(db, org.id)  # new organizations start with the server's AI / Truckstop settings, if configured
+        setup_new_org(db, org.id)  # new organizations start with the server's AI / Truckstop settings, if configured
     elif not user.is_active:
         raise LoginError("This account is disabled.")
     member = db.scalar(select(OrganizationMember).where(OrganizationMember.user_id == user.id).order_by(OrganizationMember.created_at))

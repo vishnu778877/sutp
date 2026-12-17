@@ -30,7 +30,7 @@ from .load_repo import (apply_flat, compute_fingerprint, field_meta, load_by_id,
 from .normalization import afternoon_end, resolve_candidates
 from .rules import get_rules
 from .truckstop import service as ts_service
-from .truckstop.mapping import truckstop_load_number
+from .truckstop.numbers import load_number
 from .truckstop.client import (TruckstopAuthError, TruckstopRejected, TruckstopRetryable, TruckstopUncertain, TruckstopError)
 from .validation import validate_load
 from ..policy import ai as policy_ai, engine as policy_engine, enrich as policy_enrich, settings as policy_settings
@@ -723,8 +723,7 @@ def reconcile_load(org_id, load_id) -> str:
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id)
         client = ts_service.get_client(db, org_id)
-        integ = ts_service.get_integration(db, org_id)
-        number = truckstop_load_number(org_id, load.internal_load_id, integ.mapping_config if integ else None)
+        number = load_number(db, org_id, load.internal_load_id)
     try:
         found = client.find_load_by_number(number)
     except TruckstopError as e:

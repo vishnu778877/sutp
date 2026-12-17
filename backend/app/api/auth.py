@@ -11,7 +11,7 @@ from ..security import create_token, hash_password, signed_state, verify_passwor
 from ..services.activity import log_activity
 from ..services.gmail import client as gclient
 from ..services.gmail.oauth_config import env_creds
-from ..services.env_defaults import seed_org_from_env
+from ..services.env_defaults import setup_new_org
 from ..services.google_login import BIND_COOKIE, LOGIN_SCOPES
 from .deps import Ctx, admin_ctx, auth_rate_limit, current_ctx
 
@@ -56,7 +56,7 @@ def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
     db.flush()
     db.add(OrganizationMember(org_id=org.id, user_id=user.id, role="owner"))
     log_activity(db, org.id, "user_registered", "user", str(user.id), f"Organization created by {user.email}", actor=user.email)
-    seed_org_from_env(db, org.id)
+    setup_new_org(db, org.id)
     return _auth_response(db, user, org, "owner", request)
 
 

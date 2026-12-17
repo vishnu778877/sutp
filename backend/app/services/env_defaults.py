@@ -91,6 +91,28 @@ def seed_org_from_env(db: Session, org_id) -> list[str]:
     return done
 
 
+def next_series(db: Session) -> int:
+    return (db.scalar(select(func.max(Organization.load_series))) or 0) + 1
+
+
+def setup_new_org(db: Session, org_id) -> list[str]:
+    """A brand-new organization (sign-up): its own Truckstop number series, then the env defaults. When the server's
+    Truckstop settings post as a named Truckstop user (another person's), automatic posting starts OFF: loads wait for
+    review until an admin sets this organization's own user (Settings) and turns posting on."""
+    from .rules import save_rules
+    org = db.get(Organization, org_id)
+    if org.load_series is None:
+        org.load_series = next_series(db)
+        db.flush()
+    done = seed_org_from_env(db, org_id)
+    others = db.scalar(select(func.count()).select_from(Organization).where(Organization.id != org_id))
+    if "truckstop" in done and get_settings().truckstop_post_as_user_id and others:
+        save_rules(db, org_id, {"auto_posting_enabled": False})
+        log_activity(db, org_id, "auto_posting_held", "integration", None,
+                     "Automatic posting is off until this organization's own Truckstop user (Post as user ID) is set")
+    return done
+
+
 def seed_all_orgs(db: Session) -> dict[str, list[str]]:
     """Run at API/worker startup so existing organizations pick up newly added env values."""
     if not (llm_env_ready() or truckstop_env_ready()):

@@ -34,6 +34,9 @@ class Organization(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = _pk()
     name: Mapped[str] = mapped_column(String(200))
     load_seq: Mapped[int] = mapped_column(Integer, default=0)  # for internal load ids
+    # First digit(s) of the loadNumber carriers see on Truckstop (1 -> 1001, 1002 ...), so organizations sharing one Truckstop
+    # account never send the same number. Given in order when an organization is created (services/env_defaults.py).
+    load_series: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
 
 
 class User(Base, TimestampMixin):

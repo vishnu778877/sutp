@@ -45,6 +45,23 @@ def test_four_digit_load_numbers():
     assert truckstop_load_number("b4b4a926-0000", "LD-002318") == "B4B4-LD-002318"  # default unchanged
 
 
+def test_series_load_numbers():
+    assert truckstop_load_number("b4b4a926-0000", "LD-002318", {}, series=1) == "1318"
+    assert truckstop_load_number("b4b4a926-0000", "LD-000007", {"load_number_style": "four_digit"}, series=2) == "2007"
+    assert truckstop_load_number("b4b4a926-0000", "LD-001000", {}, series=1) == "1000"
+    assert truckstop_load_number("b4b4a926-0000", "LD-000005", {"load_number_style": "prefixed"}, series=1) == "B4B4-LD-000005"
+
+
+def test_each_organization_posts_its_own_series(org, mock_ts):
+    with session_scope() as db:
+        db.get(Organization, org["org_id"]).load_series = 3
+    lid = _posted_load(org, mock_ts)
+    assert next(iter(mock_ts.loads.values()))["loadNumber"] == "3001"
+    from app.api.loads import items_for
+    with session_scope() as db:
+        assert items_for(db, [db.get(Load, lid)])[0]["truckstop_number"] == "3001"
+
+
 def test_four_digit_number_is_posted_shown_and_reconciled(org, mock_ts):
     _four_digit(org)
     body = body_for_complete()

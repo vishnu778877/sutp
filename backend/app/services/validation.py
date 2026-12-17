@@ -6,7 +6,8 @@ from datetime import date, datetime, timezone
 from ..fields import FIELD_BY_KEY, HARD_REQUIRED
 from ..timeutil import business_today
 from .load_repo import to_flat, field_meta
-from .truckstop.mapping import build_payload, truckstop_load_number, validate_payload
+from .truckstop.mapping import build_payload, validate_payload
+from .truckstop.numbers import load_number
 
 MAX_WEIGHT_LBS = 200_000
 MAX_DIM_FT = 200
@@ -164,7 +165,7 @@ def validate_load(db, load, rules: dict, mapping_cfg: dict | None, *, post_as_us
 
     # F. Truckstop mapping (only when basics are present, otherwise it just repeats 'missing')
     # Equipment/commodity mapping problems are always reported; schema validation only once basics are present.
-    payload, map_issues = build_payload(flat, internal_load_id=truckstop_load_number(load.org_id, load.internal_load_id, mapping_cfg),
+    payload, map_issues = build_payload(flat, internal_load_id=load_number(db, load.org_id, load.internal_load_id, mapping_cfg or {}),
                                         mapping_cfg=mapping_cfg,
                                         post_as_user_id=post_as_user_id)
     missing = {i["field"] for i in iss if i["code"] in ("missing_required", "conflict", "invalid_value")}

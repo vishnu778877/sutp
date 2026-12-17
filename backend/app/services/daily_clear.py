@@ -131,13 +131,14 @@ def _created(item) -> datetime | None:
 
 def clear_manual(org_id, cutoff_iso: str) -> dict:
     """Worker job: remove loads posted on Truckstop by hand (they are not in this app) that were created before the
-    cutoff. Loads this app posted are handled by clear_one and skipped here."""
+    cutoff. Loads this app posted (for any organization) are handled by clear_one and skipped here."""
     from .truckstop import service as ts_service
     from .truckstop.client import TruckstopError
     cut = datetime.fromisoformat(cutoff_iso)
     with session_scope() as db:
         client = ts_service.get_client(db, org_id)
-        ours = set(db.scalars(select(TruckstopPostedLoad.truckstop_load_id).where(TruckstopPostedLoad.org_id == org_id)))
+        # every organization's postings (organizations can share one Truckstop account): only true hand-posted loads go
+        ours = set(db.scalars(select(TruckstopPostedLoad.truckstop_load_id)))
     items, page = [], 1
     while page <= 50:
         body = client.search_loads(page=page, page_size=100).body or {}

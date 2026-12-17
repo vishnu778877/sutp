@@ -246,6 +246,22 @@ def test_loads_posted_by_hand_on_truckstop_are_removed_too(org, mock_ts):
     assert status_of(ours) == S.IGNORED
 
 
+def test_hand_posted_clear_leaves_other_organizations_postings_alone(org, mock_ts):
+    """Two organizations on one Truckstop account: one's clear must not take the other's postings for hand-posted ones."""
+    from app.models import Load, Organization
+    theirs = _posted(org)
+    with session_scope() as db:
+        other = Organization(name="Other team")
+        db.add(other)
+        db.flush()
+        db.get(Load, theirs).org_id = other.id
+        row = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == theirs))
+        row.org_id, guid = other.id, row.truckstop_load_id
+    mock_ts.loads[guid].update({"loadState": {"loadStateDescription": "Posted"}, "createDateTime": "2026-12-16T16:00:00"})
+    daily_clear.clear_manual(org["org_id"], "2026-12-16T22:30:00+00:00")
+    assert guid not in mock_ts.deleted
+
+
 def test_manual_removal_can_be_switched_off(org, mock_ts):
     _enable(org, include_manual=False)
     _tick(_az(15, 16, 0))

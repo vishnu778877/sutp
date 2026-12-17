@@ -18,6 +18,7 @@ from ..services.rules import get_rules
 from ..services.truckstop import service as ts_service
 from ..services.truckstop.client import TruckstopError
 from ..services.truckstop.mapping import truckstop_load_number
+from ..services.truckstop.numbers import series_of
 from .deps import Ctx, admin_ctx, current_ctx, member_ctx
 
 router = APIRouter(tags=["loads"])
@@ -43,7 +44,7 @@ def _posted_rate(payload: dict | None) -> float | None:
     return float(amt) if amt is not None else None
 
 
-def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | None = None) -> dict:
+def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | None = None, series: int | None = None) -> dict:
     p, d = _pickup(l), _delivery(l)
     rate = l.rate.all_in_rate if l.rate and l.rate.all_in_rate is not None else (l.rate.offered_rate if l.rate else None)
     row = posted.get(l.id)
@@ -57,7 +58,7 @@ def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | Non
             "posted_rate": _posted_rate(row.payload) if row is not None else None,
             "customer_reference": l.customer_load_reference,
             "truckstop_number": ((row.payload or {}).get("loadNumber") if row is not None else None)
-                                or truckstop_load_number(l.org_id, l.internal_load_id, mapping_cfg),
+                                or truckstop_load_number(l.org_id, l.internal_load_id, mapping_cfg, series),
             "truckstop_load_id": row.truckstop_load_id if row is not None else None,
             "received_at": (l.message.received_at if l.message else l.created_at), "issue_count": issue_counts.get(l.id, 0)}
 
@@ -75,7 +76,8 @@ def items_for(db: Session, loads: list[Load]) -> list[dict]:
             counts[l.id] = len([i for i in (v.issues if v else []) if i["severity"] == "error"])
     integ = ts_service.get_integration(db, loads[0].org_id)
     cfg = integ.mapping_config if integ else None
-    return [list_item(l, posted, counts, cfg) for l in loads]
+    series = series_of(db, loads[0].org_id)
+    return [list_item(l, posted, counts, cfg, series) for l in loads]
 
 
 @router.get("/loads/field-schema")
@@ -146,7 +148,8 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
 
 
 def internal_id_from_search(q: str) -> str | None:
-    """'B4B4-LD-000984' / 'LD-984' / 'ld984' -> 'LD-000984' (the Truckstop load number is our id with a short prefix)."""
+    """'B4B4-LD-000984' / 'LD-984' / 'ld984' -> 'LD-000984'. Short Truckstop numbers (1984) are found through the
+    posted payload's loadNumber instead."""
     m = re.fullmatch(r"(?:[0-9A-Fa-f]{4}\s*-\s*)?LD\s*-?\s*0*(\d{1,9})", q.strip(), re.I)
     return f"LD-{int(m.group(1)):06d}" if m else None
 
