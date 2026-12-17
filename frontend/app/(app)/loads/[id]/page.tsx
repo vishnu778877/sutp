@@ -252,6 +252,7 @@ export default function LoadDetailPage() {
         <div>
           <h1 className="flex flex-wrap items-center gap-3 text-xl font-semibold text-slate-900">{l.internal_load_id} <StatusBadge status={l.status} /></h1>
           <p className="mt-1 text-sm text-slate-600">{l.origin || "?"} → {l.destination || "?"} · Received {fmtDateTime(l.received_at)}{l.truckstop_load_id && <> · Truckstop # <strong className="font-mono">{l.truckstop_number}</strong></>}{l.customer_reference && <> · Customer ref <strong>{l.customer_reference}</strong></>}</p>
+          {data.mailbox?.email && <p className="mt-0.5 text-xs text-slate-500">From mailbox <strong>{data.mailbox.email}</strong>{data.mailbox.owner && <> ({data.mailbox.owner})</>}</p>}
         </div>
         {canWrite && (
           <div className="flex flex-wrap gap-2">

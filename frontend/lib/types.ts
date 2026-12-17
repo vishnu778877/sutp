@@ -1,9 +1,14 @@
 export type Role = "owner" | "admin" | "member" | "viewer";
-export interface User { id: string; email: string; full_name: string; role: Role }
+export interface User { id: string; email: string; full_name: string; role: Role; series?: number | null }
 export interface Org { id: string; name: string }
 export interface AuthResponse { access_token: string; token_type: string; user: User; organization: Org }
-export interface Me { user: User; organization: Org }
-export interface UserRow extends User { created_at: string }
+export interface Impersonator { email: string; full_name: string }
+export interface Me { user: User; organization: Org; impersonator?: Impersonator | null }
+export interface UserRow extends User {
+  created_at: string; series: number | null; auto_post: boolean; active: boolean; last_sign_in: string | null;
+  mailbox: { email: string; status: string } | null;
+}
+export interface LoadOwner { id: string; name: string; series: number | null }
 
 export type LoadStatus =
   | "EMAIL_RECEIVED" | "PROCESSING" | "EXTRACTION_COMPLETED" | "VALIDATION_IN_PROGRESS"
@@ -17,6 +22,7 @@ export interface LoadListItem {
   extraction_status: "PENDING" | "COMPLETED" | "FAILED"; status: LoadStatus;
   truckstop_load_id: string | null; received_at: string; issue_count: number;
   customer_rate: number | null; posted_rate: number | null; customer_reference: string | null; truckstop_number: string | null;
+  owner?: string | null;
   archived?: boolean;
 }
 export interface LoadsPage { items: LoadListItem[]; total: number; page: number; page_size: number }
@@ -63,6 +69,7 @@ export interface PostingAttempt {
 export type LoadAction = "edit" | "revalidate" | "retry_post" | "confirm_not_duplicate" | "ignore" | "delete_from_truckstop" | "update_on_truckstop" | "refresh" | "boost";
 export interface LoadDetail {
   load: LoadListItem;
+  mailbox?: { email: string | null; owner: string | null } | null;
   fields: Record<string, string | number | null>;
   field_meta: Record<string, FieldMeta>;
   issues: Issue[];

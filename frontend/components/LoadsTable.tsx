@@ -3,7 +3,8 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { Search, X } from "lucide-react";
 import { api } from "@/lib/api";
-import type { LoadsPage, LoadListItem } from "@/lib/types";
+import type { LoadOwner, LoadsPage, LoadListItem } from "@/lib/types";
+import { useAuth } from "@/lib/auth";
 import { fmtDate, fmtDateTime, fmtMoney, fmtNum, titleCase } from "@/lib/format";
 import { Button, Card, Column, DataTable, EmptyState, ErrorBanner, Input, Pagination, Select, StatusBadge, useAsync, Badge } from "@/components/ui";
 
@@ -24,6 +25,8 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [archived, setArchived] = useState("");
+  const [owner, setOwner] = useState("");
+  const { isAdmin } = useAuth();
   const [equipment, setEquipment] = useState("");
   const [origin, setOrigin] = useState("");
   const [destination, setDestination] = useState("");
@@ -38,13 +41,13 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
   const statusOptions = presetStatuses ?? ALL_STATUSES;
   const statuses = status || (presetStatuses ? presetStatuses.join(",") : "");
 
-  const filters = useAsync(() => api.get<{ equipment: string[] }>("/loads/filters"), []);
+  const filters = useAsync(() => api.get<{ equipment: string[]; owners?: LoadOwner[] }>("/loads/filters"), []);
   const { data, loading, error, reload } = useAsync(
     () => api.get<LoadsPage>("/loads", {
       statuses, q: dq, sort, order, page, page_size: pageSize, date_from: dateFrom, date_to: dateTo,
-      equipment, origin: dorigin, destination: ddest, archived,
+      equipment, origin: dorigin, destination: ddest, archived, owner,
     }),
-    [statuses, dq, sort, order, page, dateFrom, dateTo, equipment, dorigin, ddest, archived],
+    [statuses, dq, sort, order, page, dateFrom, dateTo, equipment, dorigin, ddest, archived, owner],
   );
   useEffect(() => {
     if (!refreshMs) return;
@@ -57,13 +60,14 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
     if (sort === k) setOrder(order === "asc" ? "desc" : "asc"); else { setSort(k); setOrder("asc"); }
     setPage(1);
   };
-  const hasFilters = !!(q || status || equipment || origin || destination || dateFrom || dateTo || archived);
-  const clear = () => { setQ(""); setStatus(""); setArchived(""); setEquipment(""); setOrigin(""); setDestination(""); setDateFrom(""); setDateTo(""); setPage(1); };
+  const hasFilters = !!(q || status || equipment || origin || destination || dateFrom || dateTo || archived || owner);
+  const clear = () => { setQ(""); setStatus(""); setArchived(""); setOwner(""); setEquipment(""); setOrigin(""); setDestination(""); setDateFrom(""); setDateTo(""); setPage(1); };
 
   const columns: Column<LoadListItem>[] = [
     { key: "id", header: "Internal Load ID", sortKey: "internal_load_id", render: (r) => <Link href={`/loads/${r.id}`} className="font-medium text-brand-700 hover:underline">{r.internal_load_id}</Link> },
     { key: "tsnum", header: "Truckstop #", render: (r) => r.truckstop_load_id
       ? <span className="whitespace-nowrap font-mono text-xs" title="The load number carriers see on Truckstop">{r.truckstop_number}</span> : "—" },
+    ...(isAdmin ? [{ key: "owner", header: "Owner", render: (r: LoadListItem) => <span className="whitespace-nowrap">{r.owner || "—"}</span> }] : []),
     { key: "ref", header: "Customer Ref", render: (r) => <span className="block max-w-[9rem] truncate" title={r.customer_reference ?? ""}>{r.customer_reference || "—"}</span> },
     { key: "subject", header: "Email Subject", render: (r) => <span className="block max-w-[16rem] truncate" title={r.email_subject ?? ""}>{r.email_subject || "—"}</span> },
     { key: "sender", header: "Sender", render: (r) => <span className="block max-w-[12rem] truncate" title={r.sender ?? ""}>{r.sender || "—"}</span> },
@@ -103,6 +107,12 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
             <option value="only">Archived loads</option>
             <option value="all">Current + archived</option>
           </Select>
+          {isAdmin && (filters.data?.owners?.length ?? 0) > 0 && (
+            <Select aria-label="Owner" className="w-48" value={owner} onChange={(e) => reset(() => setOwner(e.target.value))}>
+              <option value="">Everyone&apos;s loads</option>
+              {(filters.data?.owners ?? []).map((o) => <option key={o.id} value={o.id}>{o.name}{o.series ? ` (${o.series}xxx)` : ""}</option>)}
+            </Select>
+          )}
           <Select aria-label="Equipment" className="w-44" value={equipment} onChange={(e) => reset(() => setEquipment(e.target.value))}>
             <option value="">All equipment</option>
             {(filters.data?.equipment ?? []).map((e) => <option key={e} value={e}>{e}</option>)}

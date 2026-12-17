@@ -494,6 +494,12 @@ def _posting_allowed(db, load) -> tuple[bool, str]:
     rules = get_rules(db, load.org_id)
     if not rules.get("auto_posting_enabled", True):
         return False, "automatic posting is disabled globally"
+    if load.owner_user_id is not None:
+        from ..models import OrganizationMember
+        held = db.scalar(select(OrganizationMember.auto_post).where(OrganizationMember.org_id == load.org_id,
+                                                                    OrganizationMember.user_id == load.owner_user_id))
+        if held is False:
+            return False, "posting is held for this person (an admin can turn it on in Settings, Users)"
     if not ts_service.is_configured(ts_service.get_integration(db, load.org_id)) and ts_service._client_override is None:
         return False, "Truckstop integration is not configured"
     return True, ""
@@ -723,7 +729,7 @@ def reconcile_load(org_id, load_id) -> str:
     with session_scope() as db:
         load = load_by_id(db, org_id, load_id)
         client = ts_service.get_client(db, org_id)
-        number = load_number(db, org_id, load.internal_load_id)
+        number = load_number(db, load)
     try:
         found = client.find_load_by_number(number)
     except TruckstopError as e:

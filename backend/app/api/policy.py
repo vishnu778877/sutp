@@ -51,12 +51,12 @@ class EnabledIn(BaseModel):
 def policy_enabled(body: EnabledIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     out = save_policy(db, ctx.org_id, {"enabled": body.enabled})
     log_activity(db, ctx.org_id, "policy_updated", "policy", None,
-                 f"Posting policy switched {'ON' if body.enabled else 'OFF'}", actor=ctx.user.email)
+                 f"Posting policy switched {'ON' if body.enabled else 'OFF'}", actor=ctx.actor)
     return _out(db, ctx.org_id, out)
 
 
 @router.put("/policy/rules")
-def policy_rules(body: list[dict], ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+def policy_rules(body: list[dict], ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     """Replace the whole ordered rule list (the screen sends it after any add / edit / delete / reorder)."""
     try:
         rules = clean_rules(body)
@@ -77,7 +77,7 @@ def policy_rules(body: list[dict], ctx: Ctx = Depends(member_ctx), db: Session =
         summary.append("reordered")
     if summary:
         log_activity(db, ctx.org_id, "policy_rules_updated", "policy", None, "Policy rules: " + "; ".join(summary)[:1500],
-                     actor=ctx.user.email, meta={"before": before, "after": rules})
+                     actor=ctx.actor, meta={"before": before, "after": rules})
     return _out(db, ctx.org_id, out)
 
 
@@ -94,7 +94,7 @@ class BuildIn(BaseModel):
 
 
 @router.post("/policy/rules/build")
-def policy_build(body: BuildIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+def policy_build(body: BuildIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     """Build with AI: plain English -> a structured rule for a person to check. Saves nothing."""
     try:
         return policy_ai.build_rule(db, ctx.org_id, body.instruction, _llm(db, ctx.org_id), body.current)
@@ -190,7 +190,7 @@ def _save(db, ctx, row: CustomerProfile, data: dict, created: bool):
     before = cust.as_dict(row) if not created else {}
     for k, v in data.items():
         setattr(row, k, v)
-    row.updated_by = ctx.user.email
+    row.updated_by = ctx.actor
     try:
         db.flush()
     except IntegrityError:
@@ -200,12 +200,12 @@ def _save(db, ctx, row: CustomerProfile, data: dict, created: bool):
     changed = [k for k in cust.EDITABLE if before.get(k) != after.get(k)]
     log_activity(db, ctx.org_id, "customer_created" if created else "customer_updated", "customer", str(row.id),
                  f"Customer {row.name} " + ("created" if created else "updated: " + (", ".join(changed) or "no changes")),
-                 actor=ctx.user.email, meta={"before": {k: before.get(k) for k in changed}, "after": {k: after.get(k) for k in changed}})
+                 actor=ctx.actor, meta={"before": {k: before.get(k) for k in changed}, "after": {k: after.get(k) for k in changed}})
     return after
 
 
 @router.post("/customers")
-def customers_create(body: CustomerIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+def customers_create(body: CustomerIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     data = _normalized(body)
     row = CustomerProfile(org_id=ctx.org_id, name=data.get("name") or "")
     db.add(row)
@@ -213,20 +213,20 @@ def customers_create(body: CustomerIn, ctx: Ctx = Depends(member_ctx), db: Sessi
 
 
 @router.put("/customers/{cid}")
-def customers_update(cid: str, body: CustomerIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+def customers_update(cid: str, body: CustomerIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     row = _customer(db, ctx, cid)
     return _save(db, ctx, row, _normalized(body), False)
 
 
 @router.delete("/customers/{cid}")
-def customers_delete(cid: str, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+def customers_delete(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     row = _customer(db, ctx, cid)
     in_rules = [r["name"] for r in get_policy(db, ctx.org_id).get("rules") or [] if cid in (r.get("customer_ids") or [])]
     if in_rules:
         raise HTTPException(409, f"{row.name} is used by these policy rules: {', '.join(in_rules)}. Change those rules first.")
     name, snapshot = row.name, cust.as_dict(row)
     db.delete(row)
-    log_activity(db, ctx.org_id, "customer_deleted", "customer", cid, f"Customer {name} deleted", actor=ctx.user.email,
+    log_activity(db, ctx.org_id, "customer_deleted", "customer", cid, f"Customer {name} deleted", actor=ctx.actor,
                  meta={"before": snapshot})
     return {"ok": True}
 
@@ -236,7 +236,7 @@ def customers_delete(cid: str, ctx: Ctx = Depends(member_ctx), db: Session = Dep
 def load_policy(load_id: str, ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
     """What the policy did / does to this load and exactly what carriers see, next to the internal data."""
     load = load_by_id(db, ctx.org_id, load_id)
-    if load is None:
+    if load is None or not (ctx.sees_all or load.owner_user_id == ctx.user.id):
         raise HTTPException(404, "load not found")
     out = preview.load_view(db, load, get_policy(db, ctx.org_id))
     db.rollback()

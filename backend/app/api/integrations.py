@@ -26,7 +26,7 @@ from ..services.truckstop import service as ts
 from ..services.truckstop.mapping import merged_mapping
 from ..services.truckstop.reference import COMMODITIES, EQUIPMENT_OPTIONS, EQUIPMENT_TYPES
 from ..security import decrypt
-from .deps import Ctx, admin_ctx, current_ctx, member_ctx
+from .deps import Ctx, admin_ctx, current_ctx, member_ctx, owner_ctx
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ def _gmail_config(db, org_id, acct):
 
 @router.get("/gmail/status", tags=["gmail"])
 def gmail_status(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
-    acct = gmail.get_account(db, ctx.org_id)
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     st = db.scalar(select(GmailSyncState).where(GmailSyncState.account_id == acct.id)) if acct else None
     return {"connected": bool(acct and acct.status == "CONNECTED"), "status": acct.status if acct else "DISCONNECTED",
             "account_email": acct.email if acct else None, "auth_type": ("imap" if acct.provider == "imap" else "oauth") if acct else None,
@@ -56,7 +56,7 @@ CONNECT_BIND_COOKIE = "g_connect_bind"
 
 
 @router.post("/gmail/connect", tags=["gmail"])
-def gmail_connect(response: Response, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_connect(response: Response, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     creds = get_creds(db, ctx.org_id)
     if creds is None:
         raise HTTPException(503, "Google sign-in is not set up yet. Add the Google OAuth client ID and secret in Email Integration, or connect with an IMAP app password instead.")
@@ -87,12 +87,12 @@ def _oauth_config_out(db, org_id):
 
 
 @router.get("/gmail/oauth-config", tags=["gmail"])
-def gmail_get_oauth_config(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_get_oauth_config(ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     return _oauth_config_out(db, ctx.org_id)
 
 
 @router.put("/gmail/oauth-config", tags=["gmail"])
-def gmail_put_oauth_config(body: OAuthConfigIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_put_oauth_config(body: OAuthConfigIn, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     cid = body.client_id.strip()
     if not cid.endswith(".apps.googleusercontent.com"):
         raise HTTPException(422, "Client ID should end with .apps.googleusercontent.com (copy it from Google Cloud Console, Credentials).")
@@ -116,22 +116,22 @@ def gmail_put_oauth_config(body: OAuthConfigIn, ctx: Ctx = Depends(admin_ctx), d
             row.client_secret_enc = encrypt(secret)
     db.flush()
     reconnect = False
-    acct = gmail.get_account(db, ctx.org_id)
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     if changed and acct and acct.provider == "gmail" and acct.status == "CONNECTED":
         # refresh tokens belong to the previous client; they stop working with the new one
         gmail.mark_revoked(db, acct, "The Google OAuth client was changed. Reconnect Gmail.")
         reconnect = True
-    log_activity(db, ctx.org_id, "google_oauth_config_updated", "integration", str(row.id), "Google OAuth client updated", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "google_oauth_config_updated", "integration", str(row.id), "Google OAuth client updated", actor=ctx.actor)
     return {**_oauth_config_out(db, ctx.org_id), "reconnect_required": reconnect}
 
 
 @router.delete("/gmail/oauth-config", tags=["gmail"])
-def gmail_delete_oauth_config(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_delete_oauth_config(ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     row = db.scalar(select(GoogleOAuthSetting).where(GoogleOAuthSetting.org_id == ctx.org_id))
     if row is not None:
         db.delete(row)
         db.flush()
-        log_activity(db, ctx.org_id, "google_oauth_config_removed", "integration", str(ctx.org_id), "Google OAuth client removed", actor=ctx.user.email)
+        log_activity(db, ctx.org_id, "google_oauth_config_removed", "integration", str(ctx.org_id), "Google OAuth client removed", actor=ctx.actor)
     return _oauth_config_out(db, ctx.org_id)
 
 
@@ -141,7 +141,7 @@ class ImapConnectIn(BaseModel):
 
 
 @router.post("/gmail/connect-imap", tags=["gmail"])
-def gmail_connect_imap(body: ImapConnectIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def gmail_connect_imap(body: ImapConnectIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     """Connect a mailbox with a Google app password over IMAP (read-only). The login is verified before anything is stored."""
     pw = normalize_app_password(body.app_password)
     try:
@@ -151,8 +151,8 @@ def gmail_connect_imap(body: ImapConnectIn, ctx: Ctx = Depends(admin_ctx), db: S
         raise HTTPException(400, str(e))
     except ImapError as e:
         raise HTTPException(502, str(e))
-    acct = gmail.connect_imap_account(db, ctx.org_id, str(body.email).lower(), pw)
-    log_activity(db, ctx.org_id, "gmail_connect_method", "integration", str(acct.id), "IMAP app-password connection set up", actor=ctx.user.email)
+    acct = gmail.connect_imap_account(db, ctx.org_id, str(body.email).lower(), pw, user_id=ctx.user.id)
+    log_activity(db, ctx.org_id, "gmail_connect_method", "integration", str(acct.id), "IMAP app-password connection set up", actor=ctx.actor)
     return {"ok": True, "account_email": acct.email, "auth_type": "imap"}
 
 
@@ -223,7 +223,7 @@ def gmail_callback(request: Request, code: str | None = None, state: str | None 
         email = gclient.email_from_id_token(tok.get("id_token", ""))
         if not email:
             raise gclient.GmailApiError("could not determine the Gmail address")
-        gmail.connect_account(db, st["org"], email, tok)
+        gmail.connect_account(db, st["org"], email, tok, user_id=st.get("user"))
     except Exception as e:
         db.rollback()
         resp = RedirectResponse(f"{base}?error={quote(str(e)[:120])}")
@@ -234,21 +234,21 @@ def gmail_callback(request: Request, code: str | None = None, state: str | None 
 
 
 @router.post("/gmail/disconnect", tags=["gmail"])
-def gmail_disconnect(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
-    acct = gmail.get_account(db, ctx.org_id)
+def gmail_disconnect(ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     if acct is None:
         raise HTTPException(404, "No Gmail account connected")
     if acct.refresh_token_enc and acct.provider == "gmail":
         gclient.revoke(decrypt(acct.refresh_token_enc))
     acct.refresh_token_enc = acct.access_token_enc = None
     acct.status = "DISCONNECTED"
-    log_activity(db, ctx.org_id, "gmail_disconnected", "integration", str(acct.id), f"Gmail disconnected: {acct.email}", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "gmail_disconnected", "integration", str(acct.id), f"Gmail disconnected: {acct.email}", actor=ctx.actor)
     return {"ok": True}
 
 
 @router.post("/gmail/sync-now", tags=["gmail"])
 def gmail_sync_now(ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
-    acct = gmail.get_account(db, ctx.org_id)
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     if acct is None or acct.status not in ("CONNECTED", "ERROR"):
         raise HTTPException(409, "Gmail is not connected")
     jobs.enqueue(db, "sync_account", {"account_id": str(acct.id)}, org_id=ctx.org_id, dedupe_key=f"sync:{acct.id}")
@@ -275,7 +275,7 @@ def gmail_put_config(body: GmailConfigIn, ctx: Ctx = Depends(admin_ctx), db: Ses
             raise HTTPException(422, "processing_start_date must be YYYY-MM-DD")
     save_rules(db, ctx.org_id, {"label_filters": body.labels, "sender_filters": body.sender_filters,
                                 "subject_filters": body.subject_filters, "processing_start_date": body.processing_start_date})
-    acct = gmail.get_account(db, ctx.org_id)
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     if acct:
         acct.config = {**(acct.config or {}), "sync_frequency_seconds": body.sync_frequency_seconds}
     return _gmail_config(db, ctx.org_id, acct)
@@ -283,7 +283,7 @@ def gmail_put_config(body: GmailConfigIn, ctx: Ctx = Depends(admin_ctx), db: Ses
 
 @router.get("/gmail/labels", tags=["gmail"])
 def gmail_labels(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
-    acct = gmail.get_account(db, ctx.org_id)
+    acct = gmail.get_account(db, ctx.org_id, ctx.user.id)
     if acct is None or acct.status != "CONNECTED":
         return []
     try:
@@ -340,7 +340,7 @@ def ts_status(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
 
 
 @router.post("/truckstop/token/renew", tags=["truckstop"])
-def ts_renew_token(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def ts_renew_token(ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     """Get a fresh access token now (refresh-token grant, falling back to the password grant). Shows token handling working."""
     db.commit()
     try:
@@ -353,13 +353,13 @@ def ts_renew_token(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db))
         ok, msg = False, f"Token renewal failed: {e}"
     db.expire_all()
     log_activity(db, ctx.org_id, "truckstop_token_renewed" if ok else "truckstop_token_failed", "integration", None, msg,
-                 actor=ctx.user.email)
+                 actor=ctx.actor)
     db.commit()
     return {"ok": ok, "message": msg, "status": ts_status(ctx, db)}
 
 
 @router.put("/truckstop/credentials", tags=["truckstop"])
-def ts_put_creds(body: CredsIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def ts_put_creds(body: CredsIn, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     try:
         ts.save_credentials(db, ctx.org_id, environment=body.environment, client_id=body.client_id,
                             client_secret=body.client_secret, username=body.username, password=body.password,
@@ -367,12 +367,12 @@ def ts_put_creds(body: CredsIn, ctx: Ctx = Depends(admin_ctx), db: Session = Dep
     except ValueError as e:
         raise HTTPException(422, str(e))
     log_activity(db, ctx.org_id, "truckstop_credentials_updated", "integration", None,
-                 f"Truckstop credentials updated ({body.environment})", actor=ctx.user.email)
+                 f"Truckstop credentials updated ({body.environment})", actor=ctx.actor)
     return ts_status(ctx, db)
 
 
 @router.post("/truckstop/test", tags=["truckstop"])
-def ts_test(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def ts_test(ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     db.commit()
     ok, msg = ts.test_connection(db, ctx.org_id)
     return {"ok": ok, "message": msg}
@@ -395,7 +395,7 @@ def ts_get_mapping(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db
 
 
 @router.put("/truckstop/mapping", tags=["truckstop"])
-def ts_put_mapping(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def ts_put_mapping(body: dict, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     allowed = set(merged_mapping({}).keys())
     bad = set(body) - allowed
     if bad:
@@ -405,7 +405,7 @@ def ts_put_mapping(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depe
         integ = TruckstopIntegration(org_id=ctx.org_id, auth_status="UNCONFIGURED", mapping_config={})
         db.add(integ)
     integ.mapping_config = body
-    log_activity(db, ctx.org_id, "truckstop_mapping_updated", "integration", None, "Truckstop mapping updated", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "truckstop_mapping_updated", "integration", None, "Truckstop mapping updated", actor=ctx.actor)
     return merged_mapping(body)
 
 
@@ -452,7 +452,7 @@ def llm_list(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
 
 
 @router.post("/llm/configs", tags=["llm"])
-def llm_create(body: LLMIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_create(body: LLMIn, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     _validate_llm(body)
     if not body.api_key:
         raise HTTPException(422, "api_key is required")
@@ -461,7 +461,7 @@ def llm_create(body: LLMIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends
                          api_key_enc=encrypt(body.api_key), api_key_masked=mask(body.api_key) or "", is_active=first)
     db.add(c)
     db.flush()
-    log_activity(db, ctx.org_id, "llm_added", "integration", str(c.id), f"AI provider added: {body.provider}/{body.model}", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "llm_added", "integration", str(c.id), f"AI provider added: {body.provider}/{body.model}", actor=ctx.actor)
     return _llm_dict(c)
 
 
@@ -473,7 +473,7 @@ def _cfg(db, ctx, cid) -> LLMConfiguration:
 
 
 @router.put("/llm/configs/{cid}", tags=["llm"])
-def llm_update(cid: str, body: LLMIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_update(cid: str, body: LLMIn, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     _validate_llm(body)
     c = _cfg(db, ctx, cid)
     c.label, c.provider, c.model, c.base_url = body.label, body.provider, body.model, body.base_url
@@ -483,13 +483,13 @@ def llm_update(cid: str, body: LLMIn, ctx: Ctx = Depends(admin_ctx), db: Session
 
 
 @router.delete("/llm/configs/{cid}", tags=["llm"])
-def llm_delete(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_delete(cid: str, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     db.delete(_cfg(db, ctx, cid))
     return {"ok": True}
 
 
 @router.post("/llm/configs/{cid}/activate", tags=["llm"])
-def llm_activate(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_activate(cid: str, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     c = _cfg(db, ctx, cid)
     for o in db.scalars(select(LLMConfiguration).where(LLMConfiguration.org_id == ctx.org_id, LLMConfiguration.is_active.is_(True))):
         o.is_active = False
@@ -499,7 +499,7 @@ def llm_activate(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(
 
 
 @router.post("/llm/configs/{cid}/fallback", tags=["llm"])
-def llm_set_fallback(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_set_fallback(cid: str, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     """Make this provider the backup: used automatically when the active provider fails (rate limit, outage, bad key...)."""
     c = _cfg(db, ctx, cid)
     if c.is_active:
@@ -508,19 +508,19 @@ def llm_set_fallback(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depe
         o.is_fallback = False
     db.flush()
     c.is_fallback = True
-    log_activity(db, ctx.org_id, "llm_backup_set", "integration", str(c.id), f"Backup AI provider set: {c.provider}/{c.model}", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "llm_backup_set", "integration", str(c.id), f"Backup AI provider set: {c.provider}/{c.model}", actor=ctx.actor)
     return _llm_dict(c)
 
 
 @router.delete("/llm/configs/{cid}/fallback", tags=["llm"])
-def llm_clear_fallback(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_clear_fallback(cid: str, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     c = _cfg(db, ctx, cid)
     c.is_fallback = False
     return _llm_dict(c)
 
 
 @router.post("/llm/configs/{cid}/test", tags=["llm"])
-def llm_test(cid: str, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
+def llm_test(cid: str, ctx: Ctx = Depends(owner_ctx), db: Session = Depends(get_db)):
     c = _cfg(db, ctx, cid)
     try:
         LLMClient(c.provider, c.model, decrypt(c.api_key_enc), c.base_url).test()
@@ -559,6 +559,6 @@ def rules_put(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(g
             raise HTTPException(422, problem)
         body["daily_clear"] = {k: dc[k] for k in daily_clear.DEFAULTS} | {"enabled": bool(dc["enabled"])}
     out = save_rules(db, ctx.org_id, body)
-    log_activity(db, ctx.org_id, "rules_updated", "rules", None, "Automation rules updated", actor=ctx.user.email,
+    log_activity(db, ctx.org_id, "rules_updated", "rules", None, "Automation rules updated", actor=ctx.actor,
                  meta={"auto_posting_enabled": out["auto_posting_enabled"]})
     return out

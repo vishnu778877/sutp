@@ -4,7 +4,8 @@ import uuid
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from ..fields import FIELD_KEYS, LoadStatus as S
-from ..models import (Load, LoadStop, LoadContact, LoadRate, LoadDimension, LoadFieldSource, Organization)
+from ..models import (ConnectedEmailAccount, GmailMessage, Load, LoadStop, LoadContact, LoadRate, LoadDimension, LoadFieldSource,
+                      Organization, OrganizationMember)
 
 _LOAD_COLS = ["customer_load_reference", "commodity", "equipment_type", "equipment_requirements", "truck_quantity",
               "special_instructions", "load_notes"]
@@ -20,9 +21,29 @@ def next_internal_id(db: Session, org_id) -> str:
     return f"LD-{org.load_seq:06d}"
 
 
+def mailbox_owner(db: Session, message_id) -> uuid.UUID | None:
+    """The person whose mailbox the email arrived in."""
+    if message_id is None:
+        return None
+    return db.scalar(select(ConnectedEmailAccount.user_id).join(GmailMessage, GmailMessage.account_id == ConnectedEmailAccount.id)
+                     .where(GmailMessage.id == message_id))
+
+
+def next_owner_seq(db: Session, org_id, user_id) -> int | None:
+    """The next number in this person's series (row lock, like the organization's counter)."""
+    m = db.scalar(select(OrganizationMember).where(OrganizationMember.org_id == org_id, OrganizationMember.user_id == user_id)
+                  .with_for_update())
+    if m is None or m.load_series is None:
+        return None
+    m.load_seq += 1
+    return m.load_seq
+
+
 def new_load(db: Session, org_id, message_id, load_index: int) -> Load:
+    owner = mailbox_owner(db, message_id)
     load = Load(org_id=org_id, internal_load_id=next_internal_id(db, org_id), message_id=message_id,
-                load_index=load_index, status=S.EMAIL_RECEIVED)
+                load_index=load_index, status=S.EMAIL_RECEIVED, owner_user_id=owner,
+                owner_seq=next_owner_seq(db, org_id, owner) if owner else None)
     load.stops = [LoadStop(org_id=org_id, sequence=1, stop_type="pickup"),
                   LoadStop(org_id=org_id, sequence=2, stop_type="delivery")]
     for s in load.stops:

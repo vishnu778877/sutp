@@ -19,7 +19,7 @@ def simulate(db: Session, load: Load, rules: list[dict]) -> dict:
     flat = to_flat(load)
     ctx = engine.load_context(load, flat)
     matched = engine.matched_rules(rules, ctx, mapping)
-    internal, _ = build_payload(flat, internal_load_id=load_number(db, load.org_id, load.internal_load_id, mapping_cfg or {}),
+    internal, _ = build_payload(flat, internal_load_id=load_number(db, load, mapping_cfg or {}),
                                 mapping_cfg=mapping_cfg, post_as_user_id=integ.post_as_user_id if integ else None)
     public, changes = public_payload(load, flat, internal, matched) if internal is not None else (None, [])
     cust = flat.get("all_in_rate") if flat.get("all_in_rate") is not None else flat.get("rate")

@@ -1,6 +1,7 @@
-"""The loadNumber this organization sends to Truckstop (mapping.truckstop_load_number with its settings and series)."""
+"""The loadNumber sent to Truckstop: the load owner's series + their counter (Chris, series 1: 1001, 1002 ...), or, for a
+load without an owner, the organization's settings (mapping.truckstop_load_number)."""
 from sqlalchemy import select
-from ...models import Organization, TruckstopIntegration
+from ...models import Organization, OrganizationMember, TruckstopIntegration
 from .mapping import truckstop_load_number
 
 
@@ -8,8 +9,22 @@ def series_of(db, org_id) -> int | None:
     return db.scalar(select(Organization.load_series).where(Organization.id == org_id))
 
 
-def load_number(db, org_id, internal_load_id: str, mapping_cfg: dict | None = None) -> str:
+def member_series(db, org_id) -> dict:
+    """user_id -> series, for every person in the organization who has one."""
+    return {uid: s for uid, s in db.execute(select(OrganizationMember.user_id, OrganizationMember.load_series)
+                                             .where(OrganizationMember.org_id == org_id)) if s}
+
+
+def number_for(load, mapping_cfg: dict | None, org_series: int | None, people: dict) -> str:
+    style = (mapping_cfg or {}).get("load_number_style") or "auto"
+    series = people.get(load.owner_user_id) if load.owner_user_id else None
+    if style != "prefixed" and series and load.owner_seq:
+        return f"{series}{load.owner_seq % 1000:03d}"
+    return truckstop_load_number(load.org_id, load.internal_load_id, mapping_cfg, org_series)
+
+
+def load_number(db, load, mapping_cfg: dict | None = None) -> str:
     if mapping_cfg is None:
-        integ = db.scalar(select(TruckstopIntegration).where(TruckstopIntegration.org_id == org_id))
+        integ = db.scalar(select(TruckstopIntegration).where(TruckstopIntegration.org_id == load.org_id))
         mapping_cfg = integ.mapping_config if integ else None
-    return truckstop_load_number(org_id, internal_load_id, mapping_cfg, series_of(db, org_id))
+    return number_for(load, mapping_cfg, series_of(db, load.org_id), member_series(db, load.org_id))

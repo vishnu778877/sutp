@@ -24,7 +24,7 @@ def processing_get(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db
 
 @router.post("/processing/pause")
 def processing_pause(ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
-    svc.pause(db, ctx.org_id, ctx.user.email)
+    svc.pause(db, ctx.org_id, ctx.actor)
     db.commit()
     return _view(db, ctx.org_id)
 
@@ -48,6 +48,6 @@ def processing_resume(body: ResumeIn, ctx: Ctx = Depends(admin_ctx), db: Session
         start = body.since if body.since.tzinfo else body.since.replace(tzinfo=timezone.utc)
         if start > now + timedelta(minutes=1):
             raise HTTPException(422, "The start time cannot be in the future.")
-    out = svc.resume(db, ctx.org_id, ctx.user.email, start)
+    out = svc.resume(db, ctx.org_id, ctx.actor, start)
     db.commit()
     return {**_view(db, ctx.org_id), "skipped": out["skipped"]}

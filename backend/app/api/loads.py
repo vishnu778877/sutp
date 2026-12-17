@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from ..fields import FIELDS, LoadStatus as S
 from ..models import (ActivityLog, BackgroundJob, GmailAttachment, GmailMessage, Load, LoadDimension, LoadRate, LoadStop,
-                      TruckstopPostedLoad, TruckstopPostingAttempt)
+                      ConnectedEmailAccount, OrganizationMember, TruckstopPostedLoad, TruckstopPostingAttempt, User)
 from ..services import orchestrator as orch
 from ..services.activity import log_activity
 from ..services.documents import get_storage
@@ -18,8 +18,8 @@ from ..services.rules import get_rules
 from ..services.truckstop import service as ts_service
 from ..services.truckstop.client import TruckstopError
 from ..services.truckstop.mapping import truckstop_load_number
-from ..services.truckstop.numbers import series_of
-from .deps import Ctx, admin_ctx, current_ctx, member_ctx
+from ..services.truckstop.numbers import member_series, number_for, series_of
+from .deps import Ctx, admin_ctx, current_ctx, member_ctx, own_loads
 
 router = APIRouter(tags=["loads"])
 
@@ -44,7 +44,8 @@ def _posted_rate(payload: dict | None) -> float | None:
     return float(amt) if amt is not None else None
 
 
-def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | None = None, series: int | None = None) -> dict:
+def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | None = None, series: int | None = None,
+              people: dict | None = None, names: dict | None = None) -> dict:
     p, d = _pickup(l), _delivery(l)
     rate = l.rate.all_in_rate if l.rate and l.rate.all_in_rate is not None else (l.rate.offered_rate if l.rate else None)
     row = posted.get(l.id)
@@ -58,7 +59,8 @@ def list_item(l: Load, posted: dict, issue_counts: dict, mapping_cfg: dict | Non
             "posted_rate": _posted_rate(row.payload) if row is not None else None,
             "customer_reference": l.customer_load_reference,
             "truckstop_number": ((row.payload or {}).get("loadNumber") if row is not None else None)
-                                or truckstop_load_number(l.org_id, l.internal_load_id, mapping_cfg, series),
+                                or number_for(l, mapping_cfg, series, people or {}),
+            "owner": (names or {}).get(l.owner_user_id),
             "truckstop_load_id": row.truckstop_load_id if row is not None else None,
             "received_at": (l.message.received_at if l.message else l.created_at), "issue_count": issue_counts.get(l.id, 0)}
 
@@ -77,7 +79,10 @@ def items_for(db: Session, loads: list[Load]) -> list[dict]:
     integ = ts_service.get_integration(db, loads[0].org_id)
     cfg = integ.mapping_config if integ else None
     series = series_of(db, loads[0].org_id)
-    return [list_item(l, posted, counts, cfg, series) for l in loads]
+    people = member_series(db, loads[0].org_id)
+    owners = {l.owner_user_id for l in loads if l.owner_user_id}
+    names = {u.id: (u.full_name or u.email) for u in db.scalars(select(User).where(User.id.in_(owners)))} if owners else {}
+    return [list_item(l, posted, counts, cfg, series, people, names) for l in loads]
 
 
 @router.get("/loads/field-schema")
@@ -89,16 +94,22 @@ def field_schema(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db))
 
 @router.get("/loads/filters")
 def filters(ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
-    eq = db.scalars(select(Load.equipment_type).where(Load.org_id == ctx.org_id, Load.equipment_type.is_not(None)).distinct()
-                    .order_by(Load.equipment_type)).all()
-    return {"equipment": list(eq)}
+    eq = db.scalars(own_loads(select(Load.equipment_type).where(Load.org_id == ctx.org_id, Load.equipment_type.is_not(None)), ctx)
+                    .distinct().order_by(Load.equipment_type)).all()
+    owners = []
+    if ctx.sees_all:  # admins can show one person's loads
+        owners = [{"id": str(u.id), "name": u.full_name or u.email, "series": m.load_series}
+                  for u, m in db.execute(select(User, OrganizationMember).join(OrganizationMember, OrganizationMember.user_id == User.id)
+                                         .where(OrganizationMember.org_id == ctx.org_id, OrganizationMember.load_series.is_not(None))
+                                         .order_by(OrganizationMember.load_series))]
+    return {"equipment": list(eq), "owners": owners}
 
 
 @router.get("/loads")
 def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order: str = "desc", page: int = Query(1, ge=1),
                page_size: int = Query(25, ge=1, le=200), date_from: str | None = None, date_to: str | None = None,
                equipment: str | None = None, origin: str | None = None, destination: str | None = None,
-               archived: str = "", ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+               archived: str = "", owner: str | None = None, ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
     """archived: '' = hide archived loads unless searching (a caller's load must always be found), 'only', 'all'."""
     from sqlalchemy.orm import aliased
     P, D = aliased(LoadStop), aliased(LoadStop)
@@ -106,6 +117,9 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
             .outerjoin(P, (P.load_id == Load.id) & (P.stop_type == "pickup"))
             .outerjoin(D, (D.load_id == Load.id) & (D.stop_type == "delivery"))
             .where(Load.org_id == ctx.org_id))
+    stmt = own_loads(stmt, ctx)
+    if owner and ctx.sees_all:
+        stmt = stmt.where(Load.owner_user_id == owner)
     sts = [x for x in statuses.split(",") if x]
     if sts:
         stmt = stmt.where(Load.status.in_(sts))
@@ -180,7 +194,7 @@ def detail(db: Session, ctx: Ctx, l: Load) -> dict:
     acts = db.scalars(select(ActivityLog).where(ActivityLog.org_id == ctx.org_id, ActivityLog.entity_id == str(l.id))
                       .order_by(ActivityLog.created_at.desc()).limit(100)).all()
     return {
-        "load": items_for(db, [l])[0], "fields": to_flat(l), "field_meta": field_meta(db, l),
+        "load": items_for(db, [l])[0], "fields": to_flat(l), "mailbox": _mailbox(db, l), "field_meta": field_meta(db, l),
         "issues": v.issues if v else [],
         "email": None if m is None else {
             "id": str(m.id), "gmail_message_id": m.gmail_message_id, "gmail_thread_id": m.gmail_thread_id, "sender": m.sender,
@@ -201,9 +215,22 @@ def detail(db: Session, ctx: Ctx, l: Load) -> dict:
     }
 
 
+def _mailbox(db, l: Load) -> dict | None:
+    """Which mailbox (and person) the load's email arrived in."""
+    if l.message is None:
+        return None
+    acct = db.get(ConnectedEmailAccount, l.message.account_id)
+    who = db.get(User, l.owner_user_id) if l.owner_user_id else None
+    return {"email": acct.email if acct else None, "owner": (who.full_name or who.email) if who else None}
+
+
+def visible(ctx, l: Load | None) -> bool:
+    return l is not None and (ctx.sees_all or l.owner_user_id == ctx.user.id)
+
+
 def _get(db, ctx, load_id) -> Load:
     l = load_by_id(db, ctx.org_id, load_id)
-    if l is None:
+    if not visible(ctx, l):
         raise HTTPException(404, "Load not found")
     return l
 
@@ -227,13 +254,13 @@ def erase_all_loads(body: EraseBody, ctx: Ctx = Depends(admin_ctx), db: Session 
     if body.confirm.strip().upper() != "ERASE":
         raise HTTPException(422, 'Type ERASE to confirm')
     from ..services.jobs import enqueue
-    job = enqueue(db, "erase_loads", {"remove_live": body.remove_live, "actor": ctx.user.email}, org_id=ctx.org_id,
+    job = enqueue(db, "erase_loads", {"remove_live": body.remove_live, "actor": ctx.actor}, org_id=ctx.org_id,
                   dedupe_key=f"erase:{ctx.org_id}", max_attempts=2)
     if job is None:
         raise HTTPException(409, "An erase is already running")
     log_activity(db, ctx.org_id, "loads_erase_requested", "organization", str(ctx.org_id),
                  "Erase of all load data requested" + (" (live loads removed from Truckstop first)" if body.remove_live else ""),
-                 actor=ctx.user.email)
+                 actor=ctx.actor)
     return {"ok": True}
 
 
@@ -256,25 +283,25 @@ def _commit_and_refresh(db, ctx, load_id):
 @router.patch("/loads/{load_id}/fields")
 def patch_fields(load_id: str, body: FieldsIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     l = load_by_id(db, ctx.org_id, load_id, for_update=True)
-    if l is None:
+    if not visible(ctx, l):
         raise HTTPException(404, "Load not found")
     if l.status == S.POSTED_SUCCESSFULLY:  # live on Truckstop: the change is sent there (PUT) and saved only if accepted
         db.commit()
         try:
-            _ts_call(lambda: orch.update_posted(ctx.org_id, l.id, body.fields, ctx.user.email))
+            _ts_call(lambda: orch.update_posted(ctx.org_id, l.id, body.fields, ctx.actor))
         except orch.UpdateRejected as e:
             raise HTTPException(422, str(e))
         return _commit_and_refresh(db, ctx, load_id)
     if l.status == S.POSTING_IN_PROGRESS:
         raise HTTPException(409, f"Load is {l.status}; it cannot be edited")
     try:
-        orch.apply_user_edits(db, l, body.fields, ctx.user.email)
+        orch.apply_user_edits(db, l, body.fields, ctx.actor)
     except ValueError as e:
         raise HTTPException(422, str(e))
     if body.confirm_not_duplicate:
         l.duplicate_confirmed = True
     db.commit()
-    orch.revalidate_and_post(ctx.org_id, l.id, actor=ctx.user.email)
+    orch.revalidate_and_post(ctx.org_id, l.id, actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -282,7 +309,7 @@ def patch_fields(load_id: str, body: FieldsIn, ctx: Ctx = Depends(member_ctx), d
 def revalidate(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     _get(db, ctx, load_id)
     db.commit()
-    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.user.email)
+    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -291,9 +318,9 @@ def confirm_not_duplicate(load_id: str, ctx: Ctx = Depends(member_ctx), db: Sess
     l = _get(db, ctx, load_id)
     l.duplicate_confirmed = True
     log_activity(db, ctx.org_id, "duplicate_dismissed", "load", str(l.id), f"{l.internal_load_id} confirmed as not a duplicate",
-                 actor=ctx.user.email)
+                 actor=ctx.actor)
     db.commit()
-    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.user.email)
+    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -304,7 +331,7 @@ def retry_post(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depen
         raise HTTPException(409, f"Cannot retry a load in status {l.status}")
     l.retry_count = 0
     db.commit()
-    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.user.email)
+    orch.revalidate_and_post(ctx.org_id, load_id, actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -312,10 +339,10 @@ def retry_post(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depen
 def ignore(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     from ..state_machine import InvalidTransition, transition
     l = load_by_id(db, ctx.org_id, load_id, for_update=True)
-    if l is None:
+    if not visible(ctx, l):
         raise HTTPException(404, "Load not found")
     try:
-        transition(db, l, S.IGNORED, actor=ctx.user.email, reason="ignored by user")
+        transition(db, l, S.IGNORED, actor=ctx.actor, reason="ignored by user")
     except InvalidTransition as e:
         raise HTTPException(409, str(e))
     return _commit_and_refresh(db, ctx, load_id)
@@ -343,7 +370,7 @@ def _ts_call(fn):
 def ts_delete(load_id: str, body: DeleteIn, ctx: Ctx = Depends(member_ctx), db: Session = Depends(get_db)):
     _get(db, ctx, load_id)
     db.commit()
-    _ts_call(lambda: orch.delete_posted(ctx.org_id, load_id, body.reason, body.comment, ctx.user.email))
+    _ts_call(lambda: orch.delete_posted(ctx.org_id, load_id, body.reason, body.comment, ctx.actor))
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -353,7 +380,7 @@ def ts_refresh(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depen
     guid = _ts_call(lambda: orch.posted_guid(db, ctx.org_id, load_id))
     client = ts_service.get_client(db, ctx.org_id)
     _ts_call(lambda: client.refresh_loads([guid]))
-    log_activity(db, ctx.org_id, "truckstop_refresh", "load", load_id, "Load refreshed on Truckstop", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "truckstop_refresh", "load", load_id, "Load refreshed on Truckstop", actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
@@ -363,13 +390,18 @@ def ts_boost(load_id: str, ctx: Ctx = Depends(member_ctx), db: Session = Depends
     guid = _ts_call(lambda: orch.posted_guid(db, ctx.org_id, load_id))
     client = ts_service.get_client(db, ctx.org_id)
     _ts_call(lambda: client.boost_load(guid))
-    log_activity(db, ctx.org_id, "truckstop_boost", "load", load_id, "Load boosted on Truckstop (30 min)", actor=ctx.user.email)
+    log_activity(db, ctx.org_id, "truckstop_boost", "load", load_id, "Load boosted on Truckstop (30 min)", actor=ctx.actor)
     return _commit_and_refresh(db, ctx, load_id)
 
 
 @router.get("/attachments/{att_id}/download")
 def download(att_id: str, ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
     a = db.scalar(select(GmailAttachment).where(GmailAttachment.id == att_id, GmailAttachment.org_id == ctx.org_id))
+    if a is not None and not ctx.sees_all:  # a user may open attachments of emails in their own mailbox only
+        mine = db.scalar(select(ConnectedEmailAccount.user_id).join(GmailMessage, GmailMessage.account_id == ConnectedEmailAccount.id)
+                         .where(GmailMessage.id == a.message_id))
+        if mine != ctx.user.id:
+            a = None
     if a is None or not a.storage_key:
         raise HTTPException(404, "Attachment not available")
     safe = a.filename.replace('"', "")

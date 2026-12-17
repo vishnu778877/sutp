@@ -20,16 +20,18 @@ const nav = [
   { href: "/review", label: "Needs Human Review", icon: Eye },
   { href: "/processing", label: "Processing", icon: Loader },
   { href: "/failed", label: "Posting Failed", icon: AlertOctagon },
-  { href: "/email-integration", label: "Email Integration", icon: Mail },
-  { href: "/truckstop-integration", label: "Truckstop Integration", icon: Truck },
-  { href: "/customers", label: "Customers", icon: Users },
-  { href: "/posting-policy", label: "Posting Policy", icon: ShieldCheck },
-  { href: "/automation-rules", label: "Automation Rules", icon: SlidersHorizontal },
+  { href: "/email-integration", label: "My Mailbox", icon: Mail },
+  { href: "/truckstop-integration", label: "Truckstop Integration", icon: Truck, min: "owner" },
+  { href: "/customers", label: "Customers", icon: Users, min: "admin" },
+  { href: "/posting-policy", label: "Posting Policy", icon: ShieldCheck, min: "admin" },
+  { href: "/automation-rules", label: "Automation Rules", icon: SlidersHorizontal, min: "admin" },
   { href: "/activity", label: "Activity Logs", icon: Activity },
   { href: "/settings", label: "Settings", icon: Settings },
 ];
 
 function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+  const { isAdmin, isOwner } = useAuth();
+  const allowed = (n: { min?: string }) => !n.min || (n.min === "owner" ? isOwner : isAdmin);
   const path = usePathname();
   return (
     <nav aria-label="Main" className="flex h-full flex-col bg-navy-900 text-slate-200">
@@ -38,7 +40,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         <span className="text-sm font-semibold text-white">Load Automation</span>
       </div>
       <ul className="flex-1 space-y-0.5 overflow-y-auto px-3 pb-4">
-        {nav.map((n) => {
+        {nav.filter(allowed).map((n) => {
           const active = path === n.href || (n.href !== "/dashboard" && path.startsWith(n.href + "/")) ;
           const Icon = n.icon;
           return (
@@ -165,13 +167,24 @@ function UserMenu() {
         <div className="absolute right-0 z-40 mt-2 w-60 rounded-lg border border-slate-200 bg-white py-1 shadow-xl">
           <div className="border-b border-slate-100 px-4 py-2">
             <p className="truncate text-sm font-medium">{user?.email}</p>
-            <p className="text-xs capitalize text-slate-500">{user?.role}</p>
+            <p className="text-xs text-slate-500">{user?.role === "owner" ? "Platform owner" : user?.role === "admin" ? "Admin (lead)" : user?.role === "member" ? "User" : "Viewer"}{user?.series ? ` · series ${user.series}xxx` : ""}</p>
           </div>
           <button onClick={logout} className="flex w-full items-center gap-2 px-4 py-2 text-sm text-slate-800 hover:bg-slate-50">
             <LogOut className="h-4 w-4" aria-hidden /> Sign out
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+function ViewingAsBanner() {
+  const { impersonator, user, returnToOwner } = useAuth();
+  if (!impersonator) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 sm:px-6">
+      <span>Viewing as <b>{user?.full_name || user?.email}</b> ({user?.email}). Everything you do is recorded as {impersonator.email} (as {user?.email}).</span>
+      <button onClick={returnToOwner} className="rounded-md border border-amber-400 bg-white px-3 py-1 font-medium hover:bg-amber-100">Return to my account</button>
     </div>
   );
 }
@@ -202,6 +215,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <div className="hidden lg:block" />
           <div className="flex items-center gap-1"><NotificationBell /><UserMenu /></div>
         </header>
+        <ViewingAsBanner />
         <PausedBanner />
         <main className="mx-auto max-w-[1400px] px-3 py-5 sm:px-6">{children}</main>
       </div>

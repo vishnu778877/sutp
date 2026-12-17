@@ -148,7 +148,7 @@ def test_existing_member_does_not_swap_org_mailbox(monkeypatch):
     assert "#token=" in c.get("/api/gmail/oauth/callback", params={"code": "c", "state": q["state"][0]}, follow_redirects=False).headers["location"]
     with session_scope() as db:
         accts = {a.email: a.status for a in db.scalars(select(ConnectedEmailAccount))}
-        assert accts == {"shared@acme.test": "CONNECTED"}
+        assert accts["shared@acme.test"] == "CONNECTED"  # never swapped out; the person's own mailbox is added beside it
 
 
 def test_regular_gmail_connect_callback_still_works(monkeypatch):

@@ -52,12 +52,18 @@ def sync_frequency(account) -> int:
     return max(MIN_SYNC_SECONDS, int((account.config or {}).get("sync_frequency_seconds") or DEFAULT_SYNC_SECONDS))
 
 
-def get_account(db: Session, org_id) -> ConnectedEmailAccount | None:
-    return db.scalar(select(ConnectedEmailAccount).where(ConnectedEmailAccount.org_id == org_id)
-                     .order_by(ConnectedEmailAccount.created_at.desc()))
+def get_account(db: Session, org_id, user_id=None) -> ConnectedEmailAccount | None:
+    """This person's mailbox (or, without user_id / when they have none, the organization's unassigned one)."""
+    q = select(ConnectedEmailAccount).where(ConnectedEmailAccount.org_id == org_id).order_by(ConnectedEmailAccount.created_at.desc())
+    if user_id is not None:
+        own = db.scalar(q.where(ConnectedEmailAccount.user_id == user_id).limit(1))
+        if own is not None:
+            return own
+        return db.scalar(q.where(ConnectedEmailAccount.user_id.is_(None)).limit(1))
+    return db.scalar(q.limit(1))
 
 
-def connect_account(db: Session, org_id, email: str, token_data: dict) -> ConnectedEmailAccount:
+def connect_account(db: Session, org_id, email: str, token_data: dict, user_id=None) -> ConnectedEmailAccount:
     acct = db.scalar(select(ConnectedEmailAccount).where(ConnectedEmailAccount.org_id == org_id,
                                                          ConnectedEmailAccount.email == email))
     refresh = token_data.get("refresh_token")
@@ -69,6 +75,8 @@ def connect_account(db: Session, org_id, email: str, token_data: dict) -> Connec
             db.add(acct)
         acct.provider = "gmail"
         acct.config = {k: v for k, v in (acct.config or {}).items() if k != "imap_state"}
+    if user_id is not None:
+        acct.user_id = user_id
     if refresh:
         acct.refresh_token_enc = encrypt(refresh)
     acct.access_token_enc = encrypt(token_data["access_token"])
@@ -82,13 +90,13 @@ def connect_account(db: Session, org_id, email: str, token_data: dict) -> Connec
         db.add(GmailSyncState(org_id=org_id, account_id=acct.id, next_sync_at=utcnow()))
     else:
         st.next_sync_at = utcnow()
-    retire_other_accounts(db, org_id, acct.id)
+    retire_other_accounts(db, org_id, acct.id, acct.user_id)
     log_activity(db, org_id, "gmail_connected", "integration", str(acct.id), f"Gmail connected (Google sign-in): {email}")
     enqueue(db, "sync_account", {"account_id": str(acct.id)}, org_id=org_id, dedupe_key=f"sync:{acct.id}")
     return acct
 
 
-def connect_imap_account(db: Session, org_id, email: str, app_password: str) -> ConnectedEmailAccount:
+def connect_imap_account(db: Session, org_id, email: str, app_password: str, user_id=None) -> ConnectedEmailAccount:
     """Store an IMAP (app password) connection. The password is kept Fernet-encrypted in `refresh_token_enc`
     (that column holds the account's long-lived credential: a refresh token for provider=gmail, the app password for imap)."""
     acct = db.scalar(select(ConnectedEmailAccount).where(ConnectedEmailAccount.org_id == org_id,
@@ -97,6 +105,8 @@ def connect_imap_account(db: Session, org_id, email: str, app_password: str) -> 
         acct = ConnectedEmailAccount(org_id=org_id, email=email, config={})
         db.add(acct)
     acct.provider = "imap"
+    if user_id is not None:
+        acct.user_id = user_id
     acct.refresh_token_enc = encrypt(app_password)
     acct.access_token_enc = None
     acct.access_token_expires_at = None
@@ -111,16 +121,18 @@ def connect_imap_account(db: Session, org_id, email: str, app_password: str) -> 
         db.add(GmailSyncState(org_id=org_id, account_id=acct.id, next_sync_at=utcnow()))
     else:
         st.next_sync_at = utcnow()
-    retire_other_accounts(db, org_id, acct.id)
+    retire_other_accounts(db, org_id, acct.id, acct.user_id)
     log_activity(db, org_id, "gmail_connected", "integration", str(acct.id), f"Gmail connected (IMAP app password): {email}")
     enqueue(db, "sync_account", {"account_id": str(acct.id)}, org_id=org_id, dedupe_key=f"sync:{acct.id}")
     return acct
 
 
-def retire_other_accounts(db: Session, org_id, keep_id) -> None:
-    """One active mailbox per organization: connecting a new one (either method) disconnects the others."""
+def retire_other_accounts(db: Session, org_id, keep_id, user_id=None) -> None:
+    """One active mailbox per person: connecting a new one (either method) disconnects that person's others (or, for an
+    unassigned mailbox, the other unassigned ones). Other people's mailboxes are never touched."""
+    owner = ConnectedEmailAccount.user_id == user_id if user_id is not None else ConnectedEmailAccount.user_id.is_(None)
     for other in db.scalars(select(ConnectedEmailAccount).where(ConnectedEmailAccount.org_id == org_id,
-                                                                ConnectedEmailAccount.id != keep_id,
+                                                                ConnectedEmailAccount.id != keep_id, owner,
                                                                 ConnectedEmailAccount.status != "DISCONNECTED")):
         if other.provider == "gmail" and other.refresh_token_enc:
             try:

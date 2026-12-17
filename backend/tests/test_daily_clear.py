@@ -156,10 +156,10 @@ def _listed(org, **kw):
     from types import SimpleNamespace
     from app.api.loads import list_loads
     args = dict(statuses="", q="", sort="received_at", order="desc", page=1, page_size=200, date_from=None, date_to=None,
-                equipment=None, origin=None, destination=None, archived="")
+                equipment=None, origin=None, destination=None, archived="", owner=None)
     args.update(kw)
     with session_scope() as db:
-        return {i["id"] for i in list_loads(**args, ctx=SimpleNamespace(org_id=org["org_id"]), db=db)["items"]}
+        return {i["id"] for i in list_loads(**args, ctx=SimpleNamespace(org_id=org["org_id"], sees_all=True), db=db)["items"]}
 
 
 def test_cleared_loads_are_archived_hidden_but_still_searchable(org, mock_ts):

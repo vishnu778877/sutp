@@ -185,12 +185,12 @@ def test_connect_imap_rejects_bad_login_without_storing(monkeypatch):
     assert client.post("/api/gmail/connect-imap", headers=h, json={"email": "not-an-email", "app_password": "abcdefghijkl"}).status_code == 422
 
 
-def test_connect_imap_requires_admin_and_replaces_previous_mailbox(monkeypatch):
+def test_each_person_connects_their_own_mailbox_and_a_new_one_replaces_only_their_own(monkeypatch):
     h = register()
     monkeypatch.setattr(integrations, "ImapMailbox", _OkMailbox)
     client.post("/api/users", headers=h, json={"email": "m@acme.example.com", "password": "correct-horse-battery", "role": "member"})
     mh = {"Authorization": "Bearer " + client.post("/api/auth/login", json={"email": "m@acme.example.com", "password": "correct-horse-battery"}).json()["access_token"]}
-    assert client.post("/api/gmail/connect-imap", headers=mh, json={"email": "b@acme.example.com", "app_password": "abcdefghijkl"}).status_code == 403
+    assert client.post("/api/gmail/connect-imap", headers=mh, json={"email": "b@acme.example.com", "app_password": "abcdefghijkl"}).status_code == 200
     assert client.post("/api/gmail/connect-imap", headers=h, json={"email": "one@acme.example.com", "app_password": "abcdefghijkl"}).status_code == 200
     assert client.post("/api/gmail/connect-imap", headers=h, json={"email": "two@acme.example.com", "app_password": "abcdefghijkl"}).status_code == 200
     assert client.get("/api/gmail/status", headers=h).json()["account_email"] == "two@acme.example.com"
@@ -198,6 +198,8 @@ def test_connect_imap_requires_admin_and_replaces_previous_mailbox(monkeypatch):
         rows = {a.email: a for a in db.scalars(select(ConnectedEmailAccount))}
         assert rows["one@acme.example.com"].status == "DISCONNECTED" and rows["one@acme.example.com"].refresh_token_enc is None
         assert rows["two@acme.example.com"].status == "CONNECTED"
+        assert rows["b@acme.example.com"].status == "CONNECTED"  # the other person's mailbox is untouched
+    assert client.get("/api/gmail/status", headers=mh).json()["account_email"] == "b@acme.example.com"
     assert client.post("/api/gmail/disconnect", headers=h).status_code == 200  # no Google revoke call for IMAP accounts
 
 

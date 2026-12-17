@@ -21,10 +21,21 @@ class Ctx:
     role: str
     db: Session
     session_id: str | None = None
+    impersonator: User | None = None  # the platform owner, when they use "Log in as"
 
     @property
     def org_id(self):
         return self.org.id
+
+    @property
+    def actor(self) -> str:
+        """Who did it, for activity logs: 'owner@x (as ben@y)' while the platform owner is logged in as someone."""
+        return f"{self.impersonator.email} (as {self.user.email})" if self.impersonator else self.user.email
+
+    @property
+    def sees_all(self) -> bool:
+        """Admins (leads) and the platform owner see every load; users see the loads from their own mailbox."""
+        return ROLE_RANK[self.role] >= ROLE_RANK["admin"]
 
 
 def current_ctx(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -42,7 +53,8 @@ def current_ctx(request: Request, cred: HTTPAuthorizationCredentials | None = De
     member = db.query(OrganizationMember).filter_by(user_id=data["sub"], org_id=data["org"]).first()
     if user is None or not user.is_active or member is None:
         raise HTTPException(401, "Account disabled")
-    ctx = Ctx(user, db.get(Organization, data["org"]), member.role, db, str(sess.id))
+    imp = db.get(User, sess.impersonated_by) if sess.impersonated_by else None
+    ctx = Ctx(user, db.get(Organization, data["org"]), member.role, db, str(sess.id), imp)
     request.state.ctx = ctx
     return ctx
 
@@ -57,6 +69,13 @@ def require_role(min_role: str):
 
 member_ctx = require_role("member")
 admin_ctx = require_role("admin")
+owner_ctx = require_role("owner")  # the platform owner: Truckstop / AI / Google settings, "Log in as"
+
+
+def own_loads(stmt, ctx: Ctx):
+    """Limit a Load query to what this person may see."""
+    from ..models import Load
+    return stmt if ctx.sees_all else stmt.where(Load.owner_user_id == ctx.user.id)
 
 
 # ---- tiny in-memory rate limiter (per user/IP). For multi-replica deployments put a gateway limiter in front. ----

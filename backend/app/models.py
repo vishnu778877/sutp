@@ -50,11 +50,16 @@ class User(Base, TimestampMixin):
 
 class OrganizationMember(Base, TimestampMixin):
     __tablename__ = "organization_members"
-    __table_args__ = (UniqueConstraint("org_id", "user_id"),)
+    __table_args__ = (UniqueConstraint("org_id", "user_id"), UniqueConstraint("org_id", "load_series", name="uq_members_org_series"))
     id: Mapped[uuid.UUID] = _pk()
     org_id: Mapped[uuid.UUID] = _org()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(20), default="member")
+    # This person's Truckstop number series (Chris 1 -> 1001, 1002 ...; Ben 2 -> 2001 ...) and counter within it.
+    load_series: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    load_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Loads from this person's mailbox post automatically (subject to the organization's rules). New people start held.
+    auto_post: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
 
 
 class UserSession(Base, TimestampMixin):
@@ -62,6 +67,8 @@ class UserSession(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = _pk()
     org_id: Mapped[uuid.UUID] = _org()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    # set when the platform owner uses "Log in as": the owner's user id (actions are recorded under both names)
+    impersonated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
 
@@ -73,6 +80,8 @@ class ConnectedEmailAccount(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = _pk()
     org_id: Mapped[uuid.UUID] = _org()
     provider: Mapped[str] = mapped_column(String(20), default="gmail")
+    # the person whose mailbox this is: loads read from it belong to them (their number series, their Loads list)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     email: Mapped[str] = mapped_column(String(320))
     status: Mapped[str] = mapped_column(String(20), default="CONNECTED")  # CONNECTED|ERROR|REVOKED|DISCONNECTED
     refresh_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -146,6 +155,9 @@ class Load(Base, TimestampMixin):
     org_id: Mapped[uuid.UUID] = _org()
     internal_load_id: Mapped[str] = mapped_column(String(30))
     message_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("gmail_messages.id", ondelete="SET NULL"), nullable=True)
+    # whose mailbox the load came from, and its number in that person's series (Truckstop loadNumber)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    owner_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
     load_index: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(30), default="EMAIL_RECEIVED")
     customer_load_reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
