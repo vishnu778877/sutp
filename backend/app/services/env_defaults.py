@@ -96,9 +96,9 @@ def next_series(db: Session) -> int:
 
 
 def setup_new_org(db: Session, org_id) -> list[str]:
-    """A brand-new organization (sign-up): its own Truckstop number series, then the env defaults. When the server's
-    Truckstop settings post as a named Truckstop user (another person's), automatic posting starts OFF: loads wait for
-    review until an admin sets this organization's own user (Settings) and turns posting on."""
+    """A brand-new organization (sign-up): its own Truckstop number series, then the env defaults. Every organization
+    after the first starts with automatic posting OFF: loads wait for review until its admin sets its own Truckstop user
+    (Post as user ID, Settings) and turns posting on in Automation Rules."""
     from .rules import save_rules
     org = db.get(Organization, org_id)
     if org.load_series is None:
@@ -106,7 +106,7 @@ def setup_new_org(db: Session, org_id) -> list[str]:
         db.flush()
     done = seed_org_from_env(db, org_id)
     others = db.scalar(select(func.count()).select_from(Organization).where(Organization.id != org_id))
-    if "truckstop" in done and get_settings().truckstop_post_as_user_id and others:
+    if others:
         save_rules(db, org_id, {"auto_posting_enabled": False})
         log_activity(db, org_id, "auto_posting_held", "integration", None,
                      "Automatic posting is off until this organization's own Truckstop user (Post as user ID) is set")

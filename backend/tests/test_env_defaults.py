@@ -121,18 +121,17 @@ def test_env_seeded_settings_can_be_changed_in_the_ui_and_survive_restart(env):
     assert st["environment"] == "production" and st["username"] == "ui@acme.example.com" and st["client_id_masked"].endswith("0001")
 
 
-def test_new_organizations_get_the_next_series_and_hold_posting_as_someone_else(env, monkeypatch):
+def test_new_organizations_get_the_next_series_and_start_with_posting_held(env):
     from app.services.rules import get_rules
     with session_scope() as db:
         start = ed.next_series(db)
     first, second = _org("First"), _org("Second")
     with session_scope() as db:
-        ed.setup_new_org(db, first)   # env Truckstop without a post-as user: posting stays on
+        ed.setup_new_org(db, first)
         assert db.get(Organization, first).load_series == start
-        assert get_rules(db, first)["auto_posting_enabled"] is True
-    monkeypatch.setattr(env, "truckstop_post_as_user_id", "user-of-someone-else")
+        assert get_rules(db, first)["auto_posting_enabled"] is False  # another organization already exists
     with session_scope() as db:
-        ed.setup_new_org(db, second)  # would post as another person's Truckstop user: held
+        ed.setup_new_org(db, second)
         assert db.get(Organization, second).load_series == start + 1
         assert get_rules(db, second)["auto_posting_enabled"] is False
 
