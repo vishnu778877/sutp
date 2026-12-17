@@ -57,6 +57,7 @@ class LLMClient:
                  http: httpx.Client | None = None, timeout: float = 120.0):
         self.provider, self.model, self.api_key, self.base_url = provider, model, api_key, base_url
         self.http = http or httpx.Client(timeout=timeout)
+        self.org_id = None  # set by the factory: whose AI bill the calls go on (services/ai_usage.py)
 
     def generate_json(self, system: str, user: str, json_schema: dict | None = None, max_tokens: int = 8000) -> LLMResult:
         fn = {"openai": self._openai, "openai_compatible": self._openai, "anthropic": self._anthropic,
@@ -73,7 +74,11 @@ class LLMClient:
         if r.status_code >= 400:
             msg = r.text[:400]
             raise LLMError(f"{self.provider} HTTP {r.status_code}: {msg}")
-        return r.json()
+        j = r.json()
+        if self.org_id is not None:
+            from ..ai_usage import record
+            record(self.org_id, self.provider, self.model, j)
+        return j
 
     def _openai(self, system, user, schema, max_tokens):
         base = (self.base_url or "https://api.openai.com/v1").rstrip("/")

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity, AlertOctagon, Bell, CheckCircle2, ChevronDown, Eye, LayoutDashboard, LogOut, Loader,
-  Mail, Menu, Package, Settings, ShieldCheck, SlidersHorizontal, Truck, Users, X,
+  DollarSign, Mail, Menu, Package, Settings, ShieldCheck, SlidersHorizontal, Truck, Users, X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
@@ -22,6 +22,7 @@ const nav = [
   { href: "/failed", label: "Posting Failed", icon: AlertOctagon },
   { href: "/email-integration", label: "My Mailbox", icon: Mail },
   { href: "/truckstop-integration", label: "Truckstop Integration", icon: Truck, min: "owner" },
+  { href: "/ai-usage", label: "AI Usage", icon: DollarSign, min: "owner" },
   { href: "/customers", label: "Customers", icon: Users, min: "admin" },
   { href: "/posting-policy", label: "Posting Policy", icon: ShieldCheck, min: "admin" },
   { href: "/automation-rules", label: "Automation Rules", icon: SlidersHorizontal, min: "admin" },

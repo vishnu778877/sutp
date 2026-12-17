@@ -96,8 +96,10 @@ class BuildIn(BaseModel):
 @router.post("/policy/rules/build")
 def policy_build(body: BuildIn, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(get_db)):
     """Build with AI: plain English -> a structured rule for a person to check. Saves nothing."""
+    from ..services import ai_usage
     try:
-        return policy_ai.build_rule(db, ctx.org_id, body.instruction, _llm(db, ctx.org_id), body.current)
+        with ai_usage.scope(ctx.user.id, "policy assistant"):
+            return policy_ai.build_rule(db, ctx.org_id, body.instruction, _llm(db, ctx.org_id), body.current)
     except LLMError as e:
         raise HTTPException(502, f"The AI could not build the rule: {str(e)[:200]}")
 
@@ -127,7 +129,9 @@ def policy_test(body: TestIn, ctx: Ctx = Depends(member_ctx), db: Session = Depe
             llm = active_llm(db, ctx.org_id)[0]
         except NoLLMConfigured:
             llm = None
-    out = preview.test_rule(db, loads, get_policy(db, ctx.org_id).get("rules") or [], rule, llm)
+    from ..services import ai_usage
+    with ai_usage.scope(ctx.user.id, "policy assistant"):
+        out = preview.test_rule(db, loads, get_policy(db, ctx.org_id).get("rules") or [], rule, llm)
     db.rollback()  # a test never changes anything
     return {"summary": describe(rule, _names(db, ctx.org_id)), "results": out}
 

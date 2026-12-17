@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from .api import auth, dashboard, integrations, loads, policy, processing
+from .api import admin, auth, dashboard, integrations, loads, policy, processing
 from .api.deps import rate_limit
 from .config import get_settings
 
@@ -27,7 +27,7 @@ app = FastAPI(title="Freight Load Posting Automation", version="1.0.0", lifespan
 s = get_settings()
 app.add_middleware(CORSMiddleware, allow_origins=[s.frontend_url], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-for r in (auth.router, loads.router, dashboard.router, integrations.router, policy.router, processing.router):
+for r in (auth.router, loads.router, dashboard.router, integrations.router, policy.router, processing.router, admin.router):
     app.include_router(r, prefix="/api", dependencies=[Depends(rate_limit)])
 
 

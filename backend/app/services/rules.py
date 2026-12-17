@@ -31,7 +31,8 @@ DEFAULT_RULES = {
     # End-of-day clear (services/daily_clear.py): every load live on Truckstop is removed daily at this local time
     "daily_clear": {"enabled": False, "time": "15:30", "timezone": "America/Phoenix", "include_manual": True},
     "daily_clear_last_cutoff": None,  # state written by the scheduler only, never by the settings page
-    "dashboard_since": None,  # set by "Erase all load data": the dashboard counts emails and activity from this time on
+    "dashboard_since": None,
+    "ai_prices": {},  # USD per 1M tokens by model, set by the platform owner on the AI Usage page (services/ai_usage.py)  # set by "Erase all load data": the dashboard counts emails and activity from this time on
 }
 
 

@@ -951,3 +951,37 @@ def posted_guid(db, org_id, load_id) -> str:
         raise LookupError("load is not posted on Truckstop")
     _same_environment(db, org_id, p)
     return p.truckstop_load_id
+
+
+# ---- AI cost tracking: charge the AI calls to the person the email / load belongs to
+def _charged(fn, purpose, who):
+    import functools
+    from . import ai_usage
+
+    @functools.wraps(fn)
+    def run(db, *a, **k):
+        try:
+            uid = who(db, *a)
+        except Exception:
+            uid = None
+        with ai_usage.scope(uid, purpose):
+            return fn(db, *a, **k)
+    return run
+
+
+def _mail_owner(db, message_id, *a):
+    from ..models import ConnectedEmailAccount
+    return db.scalar(select(ConnectedEmailAccount.user_id).join(GmailMessage, GmailMessage.account_id == ConnectedEmailAccount.id)
+                     .where(GmailMessage.id == message_id))
+
+
+def _load_owner(db, load, *a):
+    if isinstance(load, Load):
+        return load.owner_user_id
+    return db.scalar(select(Load.owner_user_id).where(Load.id == load))
+
+
+process_message = _charged(process_message, "reading emails", _mail_owner)
+validate_and_route = _charged(validate_and_route, "checking loads", _load_owner)
+_ai_review = _charged(_ai_review, "AI review", _load_owner)
+_fix_invalid_locations = _charged(_fix_invalid_locations, "fixing locations", _load_owner)

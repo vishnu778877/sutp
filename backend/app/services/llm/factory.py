@@ -12,7 +12,9 @@ class NoLLMConfigured(LLMError):
 
 
 def _client(cfg: LLMConfiguration) -> LLMClient:
-    return LLMClient(cfg.provider, cfg.model, decrypt(cfg.api_key_enc), cfg.base_url)
+    c = LLMClient(cfg.provider, cfg.model, decrypt(cfg.api_key_enc), cfg.base_url)
+    c.org_id = cfg.org_id
+    return c
 
 
 def active_llm(db: Session, org_id) -> tuple[LLMClient | FallbackLLM, LLMConfiguration]:
@@ -35,6 +37,7 @@ def classifier_llm(llm, cfg, model: str | None):
         return llm
     lite_cfg = SimpleNamespace(id=f"{cfg.id}:{model}", provider=cfg.provider, model=model)
     lite = LLMClient(cfg.provider, model, decrypt(cfg.api_key_enc), cfg.base_url)
+    lite.org_id = getattr(cfg, "org_id", None)
     return FallbackLLM(lite, lite_cfg, llm, cfg)
 
 

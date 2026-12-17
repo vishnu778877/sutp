@@ -466,3 +466,19 @@ class GoogleOAuthSetting(Base, TimestampMixin):
     client_id: Mapped[str] = mapped_column(String(300))
     client_secret_enc: Mapped[str] = mapped_column(Text)
     redirect_uri: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class AIUsage(Base):
+    """One AI call: tokens by person / model / purpose (services/ai_usage.py). Costs are computed when read."""
+    __tablename__ = "ai_usage"
+    __table_args__ = (Index("ix_ai_usage_org_time", "org_id", "created_at"),)
+    id: Mapped[uuid.UUID] = _pk()
+    org_id: Mapped[uuid.UUID] = _org()
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    provider: Mapped[str] = mapped_column(String(30))
+    model: Mapped[str] = mapped_column(String(100))
+    purpose: Mapped[str] = mapped_column(String(40), default="other")
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    thinking_tokens: Mapped[int] = mapped_column(Integer, default=0)
