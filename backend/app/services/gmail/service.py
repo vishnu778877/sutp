@@ -30,6 +30,27 @@ def can_read(account) -> bool:
     return account.provider != "gmail" or not granted or READ_SCOPE in granted
 
 
+FIRST_READ_WINDOW = timedelta(hours=3)  # a newly connected mailbox reads only its last 3 hours, not its history
+
+
+def with_read_floor(account, rules: dict, has_cursor: bool) -> dict:
+    """A mailbox's first sync starts 3 hours back (saved on the account as read_from, so later syncs never go further
+    back, whatever the processing start date). Mailboxes that were already reading are left as they are."""
+    cfg = dict(account.config or {})
+    if not cfg.get("read_from") and not has_cursor:
+        cfg["read_from"] = (utcnow() - FIRST_READ_WINDOW).isoformat()
+        account.config = cfg
+    return {**rules, "_read_from": cfg["read_from"]} if cfg.get("read_from") else rules
+
+
+def read_floor(rules: dict) -> datetime | None:
+    """The latest of: resumed-from time, and this mailbox's read_from."""
+    floors = [f for f in (_resume_floor(rules),) if f]
+    if rules.get("_read_from"):
+        floors.append(datetime.fromisoformat(rules["_read_from"]))
+    return max(floors) if floors else None
+
+
 RESCAN_OVERLAP = timedelta(hours=1)  # each poll re-lists this much history so late-indexed mail is never missed
 
 
@@ -191,7 +212,7 @@ def passes_filters(rules: dict, sender: str, subject: str, received: datetime) -
                 return False
         except ValueError:
             pass
-    floor = _resume_floor(rules)
+    floor = read_floor(rules)
     if floor and received is not None:
         r = received if received.tzinfo else received.replace(tzinfo=timezone.utc)
         if r < floor:
@@ -235,9 +256,10 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
     if state.last_internal_date_ms:  # small overlap keeps frequent polls cheap; duplicates are rejected by the unique constraint
         resume = datetime.fromtimestamp(state.last_internal_date_ms / 1000, tz=timezone.utc) - RESCAN_OVERLAP
         after = max(after, resume) if after else resume
+    rules = with_read_floor(account, rules, bool(state.last_internal_date_ms))
     if after is None:
-        after = utcnow() - timedelta(days=2)  # first run without a start date: don't ingest whole history
-    floor = _resume_floor(rules)
+        after = utcnow() - FIRST_READ_WINDOW
+    floor = read_floor(rules)
     if floor and floor > after:  # resumed "from now" / from a chosen time: don't fetch what came before it
         after = floor
     labels = None

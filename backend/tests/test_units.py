@@ -575,3 +575,29 @@ def test_mailbox_sync_jobs_jump_the_ai_queue(org):
         assert claim(db).job_type == "sync_account"
         assert claim(db).job_type == "sync_account"
         assert claim(db).job_type == "process_message"
+
+
+def test_new_mailbox_reads_only_its_last_3_hours(org):
+    from datetime import timedelta
+    from sqlalchemy import func, select
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount, GmailMessage
+    from app.services.gmail import service as g
+    from app.services.rules import save_rules
+    old, new = gmail_msg("old"), gmail_msg("new")
+    old["internalDate"] = str(int(old["internalDate"]) - 5 * 3600 * 1000)  # 5 hours ago
+    seen = {}
+
+    class F(FakeGmail):
+        def list_messages(self, q="", label_ids=None, max_pages=5):
+            seen["q"] = q
+            return super().list_messages(q, label_ids, max_pages)
+    with session_scope() as db:
+        save_rules(db, org["org_id"], {"processing_start_date": "2020-01-01"})  # an old start date does not widen it
+        a = db.get(ConnectedEmailAccount, org["account_id"])
+        g.sync_account(db, a, F([new, old]))
+        after = int(seen["q"].split("after:")[1].split()[0])
+        assert abs(after - (g.utcnow() - timedelta(hours=3)).timestamp()) < 60
+        assert a.config["read_from"]
+    with session_scope() as db:
+        assert db.scalars(select(GmailMessage.gmail_message_id)).all() == ["new"]  # the 5-hour-old email is skipped

@@ -39,10 +39,11 @@ def sync_imap_account(db: Session, account: ConnectedEmailAccount, mailbox: Imap
             since = datetime.fromisoformat(rules["processing_start_date"]).replace(tzinfo=timezone.utc)
         except ValueError:
             pass
+    from .service import FIRST_READ_WINDOW, read_floor, with_read_floor
+    rules = with_read_floor(account, rules, bool((account.config or {}).get("imap_state")))
     if since is None:
-        since = utcnow() - timedelta(days=2)  # first run without a start date: don't ingest the whole history
-    from ..pause import resume_floor
-    floor = resume_floor(rules)  # resumed from a chosen time: earlier mail is skipped (passes_filters checks the exact time)
+        since = utcnow() - FIRST_READ_WINDOW
+    floor = read_floor(rules)  # resumed / first-read time: earlier mail is skipped (passes_filters checks the exact time)
     if floor and floor > since:
         since = floor
     folders = rules.get("label_filters") or ["INBOX"]

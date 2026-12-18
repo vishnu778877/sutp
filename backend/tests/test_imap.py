@@ -23,7 +23,9 @@ def make_mail(subject="Load REF1", sender="shipper@cust.example.com", mid="<a1@c
               attach=True, references=None):
     m = EmailMessage()
     m["From"], m["To"], m["Subject"], m["Message-ID"] = sender, "ops@acme.example.com", subject, mid
-    m["Date"] = "Mon, 16 Nov 2026 10:00:00 +0000"
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+    m["Date"] = format_datetime(datetime.now(timezone.utc) - timedelta(minutes=10))  # recent: inside the first-read window
     if references:
         m["References"] = references
     m.set_content(body)
