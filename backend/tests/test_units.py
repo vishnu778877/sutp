@@ -562,3 +562,16 @@ def test_gmail_quota_keeps_what_was_fetched_and_carries_on(org, monkeypatch):
                 break
     with session_scope() as db:
         assert count(db) == 10 and runs == 3
+
+
+def test_mailbox_sync_jobs_jump_the_ai_queue(org):
+    from app.db import session_scope
+    from app.services.jobs import claim, enqueue
+    with session_scope() as db:
+        enqueue(db, "process_message", {"message_id": "x"}, org_id=org["org_id"])
+        enqueue(db, "sync_account", {"account_id": str(org["account_id"])}, org_id=org["org_id"], delay_seconds=-1)
+        enqueue(db, "sync_account", {"account_id": "y"}, org_id=org["org_id"])
+    with session_scope() as db:
+        assert claim(db).job_type == "sync_account"
+        assert claim(db).job_type == "sync_account"
+        assert claim(db).job_type == "process_message"

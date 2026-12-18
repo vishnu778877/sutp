@@ -28,7 +28,9 @@ def enqueue(db: Session, job_type: str, payload: dict, *, org_id=None, delay_sec
 def claim(db: Session) -> BackgroundJob | None:
     now = utcnow()
     job = db.scalar(select(BackgroundJob).where(BackgroundJob.status == "PENDING", BackgroundJob.run_at <= now)
-                    .order_by(BackgroundJob.run_at).limit(1).with_for_update(skip_locked=True))
+                    # mailbox syncs first: they take a second, and must not wait behind a long queue of AI work
+                    .order_by((BackgroundJob.job_type != "sync_account"), BackgroundJob.run_at)
+                    .limit(1).with_for_update(skip_locked=True))
     if job is None:
         return None
     job.status = "RUNNING"
