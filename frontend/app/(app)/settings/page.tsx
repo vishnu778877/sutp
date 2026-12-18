@@ -5,7 +5,7 @@ import { Plus, PlayCircle, Power, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import type { LlmConfig, LlmProviderInfo, Rules, UserRow, Role } from "@/lib/types";
 import { EmailProcessingCard } from "@/components/EmailProcessing";
-import { fmtDate } from "@/lib/format";
+import { fmtDate, seriesMask } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
 import {
   Badge, Button, Card, Column, ConfirmDialog, DataTable, EmptyState, ErrorBanner, Field, Input, Modal, PageHeader, Select, Skeleton, Tabs, Toggle,
@@ -176,7 +176,14 @@ function Users() {
         <option value="admin">Admin (lead)</option><option value="member">User</option><option value="viewer">Viewer</option>
       </Select>
     ) : <Badge tone={u.role === "owner" ? "purple" : u.role === "admin" ? "blue" : "gray"}>{ROLE_LABEL[u.role] ?? u.role}</Badge> },
-    { key: "s", header: "Truckstop #", render: (u) => u.series ? <span className="font-mono text-xs" title="Their loads are numbered in this series on Truckstop">{u.series}xxx</span> : "—" },
+    { key: "s", header: "Code", render: (u) => editable(u) && u.role !== "owner" && u.role !== "viewer" ? (
+      <span className="inline-flex items-center gap-1.5" title="Agent code: the first digits of their Truckstop and load board numbers">
+        <Input aria-label={`Agent code of ${u.email}`} key={`${u.id}-${u.series}`} className="w-16 font-mono" type="number" min={1} max={99}
+          defaultValue={u.series ?? ""} disabled={busy === `p${u.id}`}
+          onBlur={(e) => { const v = Number(e.target.value); if (v && v !== u.series) patch(u, { series: v }, `${u.email}: numbers now start with ${v}`); }} />
+        <span className="font-mono text-xs text-slate-500">{u.series ? seriesMask(u.series) : ""}</span>
+      </span>
+    ) : u.series ? <span className="font-mono text-xs">{seriesMask(u.series)}</span> : "—" },
     { key: "m", header: "Mailbox", render: (u) => u.mailbox
       ? <span className="inline-flex items-center gap-1.5 text-xs">{u.mailbox.email}<Badge tone={u.mailbox.status === "CONNECTED" ? "green" : "amber"}>{u.mailbox.status === "CONNECTED" ? "read" : u.mailbox.status.toLowerCase()}</Badge></span>
       : <span className="text-xs text-slate-500">not connected</span> },

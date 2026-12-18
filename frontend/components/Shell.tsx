@@ -10,7 +10,7 @@ import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
 import type { NotificationItem } from "@/lib/types";
 import { cx, Spinner } from "@/components/ui";
-import { timeAgo } from "@/lib/format";
+import { seriesMask, timeAgo } from "@/lib/format";
 import { PausedBanner } from "@/components/EmailProcessing";
 
 const nav = [
@@ -168,7 +168,7 @@ function UserMenu() {
         <div className="absolute right-0 z-40 mt-2 w-60 rounded-lg border border-slate-200 bg-white py-1 shadow-xl">
           <div className="border-b border-slate-100 px-4 py-2">
             <p className="truncate text-sm font-medium">{user?.email}</p>
-            <p className="text-xs text-slate-500">{user?.role === "owner" ? "Platform owner" : user?.role === "admin" ? "Admin (lead)" : user?.role === "member" ? "User" : "Viewer"}{user?.series ? ` · series ${user.series}xxx` : ""}</p>
+            <p className="text-xs text-slate-500">{user?.role === "owner" ? "Platform owner" : user?.role === "admin" ? "Admin (lead)" : user?.role === "member" ? "User" : "Viewer"}{user?.series ? ` · numbers ${seriesMask(user.series)}` : ""}</p>
           </div>
           <button onClick={logout} className="flex w-full items-center gap-2 px-4 py-2 text-sm text-slate-800 hover:bg-slate-50">
             <LogOut className="h-4 w-4" aria-hidden /> Sign out

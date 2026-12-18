@@ -42,3 +42,8 @@ export function timeAgo(s: string | null | undefined): string {
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return `${Math.floor(diff / 86400)}d ago`;
 }
+
+/** How a person's Truckstop numbers look: code 22 -> "22xx", series 1 -> "1xxx" (always four digits). */
+export function seriesMask(series: number): string {
+  return series >= 10 ? `${series}xx` : `${series}xxx`;
+}

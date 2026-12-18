@@ -141,6 +141,7 @@ class UserPatch(BaseModel):
     role: str | None = None
     auto_post: bool | None = None
     full_name: str | None = Field(default=None, max_length=200)
+    series: int | None = Field(default=None, ge=1, le=99)  # agent code: the first digits of their Truckstop numbers
 
 
 ASSIGNABLE = ("admin", "member", "viewer")  # "owner" is the platform owner only, never given through the API
@@ -200,6 +201,14 @@ def update_user(user_id: str, body: UserPatch, ctx: Ctx = Depends(admin_ctx), db
     if body.auto_post is not None and body.auto_post != m.auto_post:
         m.auto_post = body.auto_post
         changes.append("posting " + ("on" if body.auto_post else "held"))
+    if body.series is not None and body.series != m.load_series:
+        taken = db.scalar(select(User.email).join(OrganizationMember, OrganizationMember.user_id == User.id)
+                          .where(OrganizationMember.org_id == ctx.org_id, OrganizationMember.load_series == body.series,
+                                 OrganizationMember.user_id != m.user_id))
+        if taken:
+            raise HTTPException(409, f"Code {body.series} is already used by {taken}")
+        changes.append(f"code {m.load_series} -> {body.series}")
+        m.load_series = body.series
     if body.full_name is not None and body.full_name != u.full_name:
         u.full_name = body.full_name
         changes.append("name")

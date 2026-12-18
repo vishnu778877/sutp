@@ -130,3 +130,20 @@ def test_google_sign_in_of_a_new_person_joins_the_company_held(monkeypatch):
         u = db.scalar(select(User).where(User.email == "new@co.example.com"))
         m = db.scalar(select(OrganizationMember).where(OrganizationMember.user_id == u.id))
         assert str(m.org_id) == c["org_id"] and m.role == "member" and m.load_series == 3 and m.auto_post is False
+
+
+def test_agent_codes_give_four_digit_numbers(mock_ts):
+    """Two-digit agent codes (Ben 11, Chris 22 ...): code + two digits of the person's counter, still four digits."""
+    from app.services.truckstop.mapping import series_number
+    assert (series_number(22, 1), series_number(22, 2355), series_number(1, 7), series_number(11, 100)) == ("2201", "2255", "1007", "1100")
+    c = _company()
+    assert client.patch(f"/api/users/{c['chris']['id']}", headers=c["ch"], json={"series": 22}).status_code == 200
+    r = client.patch(f"/api/users/{c['ben']['id']}", headers=c["ch"], json={"series": 22, "auto_post": True})
+    assert r.status_code == 409 and "chris@co.example.com" in r.json()["detail"]  # a code belongs to one person
+    assert client.patch(f"/api/users/{c['ben']['id']}", headers=c["ch"], json={"series": 100}).status_code == 422
+    assert client.patch(f"/api/users/{c['ben']['id']}", headers=c["ch"], json={"series": 11}).json()["series"] == 11
+    a = _load_from(c, c["chris"], "REF-A", "m1")
+    assert status_of(a) == S.POSTED_SUCCESSFULLY
+    assert {v["loadNumber"] for v in mock_ts.loads.values()} == {"2201"}
+    # the next new person gets the next free code in the pattern
+    assert client.post("/api/users", headers=c["owner"], json={"email": "kent@co.example.com", "role": "member"}).json()["series"] == 33

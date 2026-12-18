@@ -37,6 +37,14 @@ DEFAULT_MAPPING = {
                         "pallet exch": 3, "exchange pallet": 3},
 }
 
+def series_number(series: int, n: int) -> str:
+    """Always four digits: a one-digit series keeps three digits of the counter (series 1 -> 1318), a two-digit agent
+    code keeps two (code 22 -> 2218). The counter part repeats after 999 / 99; the daily clear keeps that safe."""
+    if series >= 10:
+        return f"{series}{n % 100:02d}"
+    return f"{series}{n % 1000:03d}"
+
+
 def truckstop_load_number(org_id, internal_load_id: str, mapping_cfg: dict | None = None, series: int | None = None) -> str:
     """The `loadNumber` we send to Truckstop, which is also what reconciliation searches for. Internal ids restart at
     LD-000001 per organization, but organizations (and a fresh database) can share one Truckstop account, so by default a
@@ -48,7 +56,7 @@ def truckstop_load_number(org_id, internal_load_id: str, mapping_cfg: dict | Non
     if m and style != "prefixed":
         n = int(m.group(1))
         if series:
-            return f"{series}{n % 1000:03d}"
+            return series_number(series, n)
         if style == "four_digit":
             return f"{n % 10000:04d}"
     return f"{str(org_id).replace('-', '')[:4].upper()}-{internal_load_id}"

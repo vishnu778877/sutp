@@ -5,7 +5,7 @@ import { Search, X } from "lucide-react";
 import { api } from "@/lib/api";
 import type { LoadOwner, LoadsPage, LoadListItem } from "@/lib/types";
 import { useAuth } from "@/lib/auth";
-import { fmtDate, fmtDateTime, fmtMoney, fmtNum, titleCase } from "@/lib/format";
+import { fmtDate, fmtDateTime, fmtMoney, fmtNum, seriesMask, titleCase } from "@/lib/format";
 import { Button, Card, Column, DataTable, EmptyState, ErrorBanner, Input, Pagination, Select, StatusBadge, useAsync, Badge } from "@/components/ui";
 
 const ALL_STATUSES = [
@@ -110,7 +110,7 @@ export function LoadsTable({ presetStatuses, emptyTitle, emptyMessage, refreshMs
           {isAdmin && (filters.data?.owners?.length ?? 0) > 0 && (
             <Select aria-label="Owner" className="w-48" value={owner} onChange={(e) => reset(() => setOwner(e.target.value))}>
               <option value="">Everyone&apos;s loads</option>
-              {(filters.data?.owners ?? []).map((o) => <option key={o.id} value={o.id}>{o.name}{o.series ? ` (${o.series}xxx)` : ""}</option>)}
+              {(filters.data?.owners ?? []).map((o) => <option key={o.id} value={o.id}>{o.name}{o.series ? ` (${seriesMask(o.series)})` : ""}</option>)}
             </Select>
           )}
           <Select aria-label="Equipment" className="w-44" value={equipment} onChange={(e) => reset(() => setEquipment(e.target.value))}>

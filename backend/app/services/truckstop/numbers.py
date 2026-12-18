@@ -1,8 +1,8 @@
-"""The loadNumber sent to Truckstop: the load owner's series + their counter (Chris, series 1: 1001, 1002 ...), or, for a
+"""The loadNumber sent to Truckstop: the load owner's agent code + their counter, always four digits (Chris, code 22: 2201, 2202 ...), or, for a
 load without an owner, the organization's settings (mapping.truckstop_load_number)."""
 from sqlalchemy import select
 from ...models import Organization, OrganizationMember, TruckstopIntegration
-from .mapping import truckstop_load_number
+from .mapping import series_number, truckstop_load_number
 
 
 def series_of(db, org_id) -> int | None:
@@ -19,7 +19,7 @@ def number_for(load, mapping_cfg: dict | None, org_series: int | None, people: d
     style = (mapping_cfg or {}).get("load_number_style") or "auto"
     series = people.get(load.owner_user_id) if load.owner_user_id else None
     if style != "prefixed" and series and load.owner_seq:
-        return f"{series}{load.owner_seq % 1000:03d}"
+        return series_number(series, load.owner_seq)
     return truckstop_load_number(load.org_id, load.internal_load_id, mapping_cfg, org_series)
 
 
