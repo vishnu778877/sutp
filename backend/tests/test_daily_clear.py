@@ -268,3 +268,21 @@ def test_manual_removal_can_be_switched_off(org, mock_ts):
     _tick(_az(16, 15, 30))
     with session_scope() as db:
         assert db.scalar(select(BackgroundJob).where(BackgroundJob.job_type == "clear_manual")) is None
+
+
+def test_end_of_day_clear_starts_everyones_numbers_over(org, mock_ts):
+    from app.models import OrganizationMember
+    _enable(org)
+    _tick(_az(16, 10, 0))
+    from app.models import User
+    with session_scope() as db:
+        u = User(email="agent@co.example.com", full_name="", password_hash="x")
+        db.add(u)
+        db.flush()
+        db.add(OrganizationMember(org_id=org["org_id"], user_id=u.id, role="member", load_series=22, load_seq=57))
+    _tick(_az(16, 15, 0))  # before 3:30: counters kept
+    with session_scope() as db:
+        assert db.scalar(select(func.max(OrganizationMember.load_seq)).where(OrganizationMember.org_id == org["org_id"])) == 57
+    _tick(_az(16, 15, 31))
+    with session_scope() as db:
+        assert db.scalar(select(func.max(OrganizationMember.load_seq)).where(OrganizationMember.org_id == org["org_id"])) == 0
