@@ -3,7 +3,7 @@ number of workers can run concurrently without double-processing. Partial unique
 queueing the same logical job twice while one is pending/running."""
 import logging
 from datetime import timedelta
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..models import BackgroundJob, utcnow
@@ -25,11 +25,21 @@ def enqueue(db: Session, job_type: str, payload: dict, *, org_id=None, delay_sec
     return job
 
 
+# First come, first served, one email at a time: the later a stage, the sooner it runs, so a load that is already
+# being worked on goes all the way to Truckstop before the next email is read. Within a stage, oldest job first.
+# Mailbox syncs come before everything (they take a second and only add emails to the end of the line).
+STAGE_ORDER = {"sync_account": 0, "post_load": 1, "update_rate": 1, "clear_posted": 1, "clear_manual": 1, "erase_loads": 1,
+               "validate_load": 2, "process_message": 3}
+
+
+def _stage():
+    return case(STAGE_ORDER, value=BackgroundJob.job_type, else_=2)
+
+
 def claim(db: Session) -> BackgroundJob | None:
     now = utcnow()
     job = db.scalar(select(BackgroundJob).where(BackgroundJob.status == "PENDING", BackgroundJob.run_at <= now)
-                    # mailbox syncs first: they take a second, and must not wait behind a long queue of AI work
-                    .order_by((BackgroundJob.job_type != "sync_account"), BackgroundJob.run_at)
+                    .order_by(_stage(), BackgroundJob.created_at)
                     .limit(1).with_for_update(skip_locked=True))
     if job is None:
         return None

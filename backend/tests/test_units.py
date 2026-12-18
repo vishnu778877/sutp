@@ -601,3 +601,19 @@ def test_new_mailbox_reads_only_its_last_3_hours(org):
         assert a.config["read_from"]
     with session_scope() as db:
         assert db.scalars(select(GmailMessage.gmail_message_id)).all() == ["new"]  # the 5-hour-old email is skipped
+
+
+def test_jobs_run_first_come_first_served_one_email_at_a_time(org):
+    """A load already being worked on goes to Truckstop before the next email is read; oldest first within a stage."""
+    from app.db import session_scope
+    from app.services.jobs import claim, enqueue
+    with session_scope() as db:
+        enqueue(db, "process_message", {"message_id": "email-1"}, org_id=org["org_id"])
+        enqueue(db, "process_message", {"message_id": "email-2"}, org_id=org["org_id"])
+        enqueue(db, "validate_load", {"load_id": "load-a"}, org_id=org["org_id"])
+        enqueue(db, "post_load", {"load_id": "load-b"}, org_id=org["org_id"])
+    order = []
+    with session_scope() as db:
+        while (j := claim(db)) is not None:
+            order.append(j.payload.get("message_id") or j.payload.get("load_id"))
+    assert order == ["load-b", "load-a", "email-1", "email-2"]
