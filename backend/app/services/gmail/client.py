@@ -26,6 +26,10 @@ class GmailApiError(Exception):
     pass
 
 
+class GmailRateLimited(GmailApiError):
+    """Google's per-mailbox quota ("Units per minute per user"): wait a minute and carry on, nothing is wrong."""
+
+
 def _creds(creds):
     """Explicit per-organization credentials (UI), else the server's env settings."""
     if creds is not None:
@@ -103,7 +107,10 @@ class GmailClient:
             r = self.http.get(f"{API}{path}", params=params, headers={"Authorization": f"Bearer {tok}"})
             if r.status_code == 401 and attempt == 0:
                 continue
-            if r.status_code in (401, 403) and "insufficient" not in r.text.lower() and attempt == 1:
+            low = r.text.lower()
+            if r.status_code == 429 or (r.status_code == 403 and ("ratelimitexceeded" in low or "quota exceeded" in low)):
+                raise GmailRateLimited(f"Gmail rate limit {r.status_code}")
+            if r.status_code in (401, 403) and "insufficient" not in low and "quota" not in low and attempt == 1:
                 raise GmailAuthRevoked("Gmail rejected the credentials; reconnect Gmail.")
             if r.status_code == 429 or r.status_code >= 500:
                 raise GmailApiError(f"Gmail API temporary error {r.status_code}")

@@ -31,7 +31,7 @@ def _id_token(email, verified=True, name="Pat Broker"):
 
 def _fake_exchange(email, verified=True, refresh="rt-1"):
     def f(code, http=None, creds=None):
-        tok = {"access_token": "at", "expires_in": 3600, "scope": "gmail.readonly", "id_token": _id_token(email, verified)}
+        tok = {"access_token": "at", "expires_in": 3600, "scope": "openid https://www.googleapis.com/auth/gmail.readonly", "id_token": _id_token(email, verified)}
         if refresh:
             tok["refresh_token"] = refresh
         return tok

@@ -12,11 +12,24 @@ from ..activity import log_activity, notify
 from ..documents import SUPPORTED_EXT, effective_filename, get_storage, make_storage_key
 from ..jobs import enqueue
 from ..rules import get_rules
-from .client import GmailApiError, GmailAuthRevoked, GmailClient, parse_message, sha256
+from .client import GmailApiError, GmailAuthRevoked, GmailClient, GmailRateLimited, parse_message, sha256
 
 log = logging.getLogger(__name__)
 MIN_SYNC_SECONDS = 5
 DEFAULT_SYNC_SECONDS = max(MIN_SYNC_SECONDS, get_settings().gmail_poll_seconds)
+MAX_FETCH_PER_SYNC = 100  # messages downloaded per sync run: keeps a first sync / catch-up under Google's per-minute quota
+RATE_LIMIT_WAIT = timedelta(seconds=60)
+READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+NO_READ_PERMISSION = ("Google did not give permission to read this mailbox. Sign out, sign in again with Google and tick "
+                      "the box that lets the app read your email.")
+
+
+def can_read(account) -> bool:
+    """False only when Google told us which permissions were granted and reading mail is not one of them."""
+    granted = (account.scopes or "").split()
+    return account.provider != "gmail" or not granted or READ_SCOPE in granted
+
+
 RESCAN_OVERLAP = timedelta(hours=1)  # each poll re-lists this much history so late-indexed mail is never missed
 
 
@@ -82,8 +95,8 @@ def connect_account(db: Session, org_id, email: str, token_data: dict, user_id=N
     acct.access_token_enc = encrypt(token_data["access_token"])
     acct.access_token_expires_at = utcnow() + timedelta(seconds=int(token_data.get("expires_in", 3600)))
     acct.scopes = token_data.get("scope", "")
-    acct.status = "CONNECTED"
-    acct.last_error = None
+    acct.status = "CONNECTED" if can_read(acct) else "ERROR"
+    acct.last_error = None if can_read(acct) else NO_READ_PERMISSION
     db.flush()
     st = db.scalar(select(GmailSyncState).where(GmailSyncState.account_id == acct.id))
     if st is None:
@@ -206,6 +219,12 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
     if not rules.get("gmail_monitoring_enabled", True) or (rules.get("processing") or {}).get("paused"):
         state.next_sync_at = utcnow() + timedelta(seconds=sync_frequency(account))
         return stats  # the read position is kept, so on resume the paused period can still be fetched
+    if not can_read(account):  # signed in without ticking "read your email": say so instead of failing every minute
+        account.status, account.last_error = "ERROR", NO_READ_PERMISSION
+        state.next_sync_at = utcnow() + timedelta(hours=1)
+        notify(db, account.org_id, "integration", f"{account.email}: mailbox not readable", NO_READ_PERMISSION,
+               dedupe_key=f"gmail_scope:{account.id}")
+        return stats
     client = client or client_for(db, account)
     after = None
     if rules.get("processing_start_date"):
@@ -241,41 +260,65 @@ def sync_account(db: Session, account: ConnectedEmailAccount, client: GmailClien
     except GmailAuthRevoked as e:
         mark_revoked(db, account, str(e))
         raise
+    except GmailRateLimited:
+        state.next_sync_at = utcnow() + RATE_LIMIT_WAIT
+        stats["rate_limited"] = True
+        return stats
     stats["listed"] = len(listed)
     max_ms = state.last_internal_date_ms or 0
-    for ref in listed:
+    fetched, partial = 0, False
+    # oldest first (Gmail lists newest first): when a run stops early, everything before the read position is stored,
+    # so the position can always move forward and the next run picks up the rest
+    for ref in reversed(listed):
         mid = ref["id"]
         if db.scalar(select(GmailMessage.id).where(GmailMessage.org_id == account.org_id, GmailMessage.gmail_message_id == mid)):
             continue
-        parsed = parse_message(client.get_message(mid))
-        max_ms = max(max_ms, parsed["internal_date_ms"])
-        if not passes_filters(rules, parsed["sender"], parsed["subject"], parsed["received_at"]):
-            stats["skipped"] += 1
-            continue
-        from ..documents import choose_body
-        body = choose_body(parsed["text_plain"], parsed["text_html"])
-        msg = GmailMessage(org_id=account.org_id, account_id=account.id, gmail_message_id=mid,
-                           gmail_thread_id=parsed["thread_id"] or mid, sender=parsed["sender"][:500],
-                           subject=parsed["subject"], received_at=parsed["received_at"], label_ids=parsed["label_ids"],
-                           body_text=body, status="RECEIVED")
+        if fetched >= MAX_FETCH_PER_SYNC:  # the rest on the next run (soon); what is stored so far is kept
+            partial = True
+            break
+        fetched += 1
         try:
             with db.begin_nested():
-                db.add(msg)
-                db.flush()
-        except IntegrityError:
-            continue  # concurrent worker already stored it
-        for a in parsed["attachments"]:
-            _store_attachment(db, client, account, msg, mid, a)
-        enqueue(db, "process_message", {"message_id": str(msg.id)}, org_id=account.org_id, dedupe_key=f"msg:{msg.id}")
-        stats["new"] += 1
+                parsed = parse_message(client.get_message(mid))
+                _store_message(db, client, account, rules, mid, parsed, stats)
+        except GmailRateLimited:  # Google's per-minute quota: keep what is stored, carry on in a minute
+            partial = stats["rate_limited"] = True
+            break
+        max_ms = max(max_ms, parsed["internal_date_ms"])
     if max_ms:
         state.last_internal_date_ms = max_ms
     state.last_sync_at = utcnow()
     state.next_sync_at = utcnow() + timedelta(seconds=sync_frequency(account))
+    if partial:  # more to fetch: soon, or in a minute after Google's per-minute quota
+        state.next_sync_at = utcnow() + (RATE_LIMIT_WAIT if stats.get("rate_limited") else timedelta(seconds=MIN_SYNC_SECONDS))
+        stats["more"] = True
     account.last_error = None
     if account.status in ("ERROR",):
         account.status = "CONNECTED"
     return stats
+
+
+def _store_message(db, client, account, rules, mid, parsed, stats) -> None:
+    """One downloaded message: filters, then the message, its attachments and its processing job."""
+    if not passes_filters(rules, parsed["sender"], parsed["subject"], parsed["received_at"]):
+        stats["skipped"] += 1
+        return
+    from ..documents import choose_body
+    body = choose_body(parsed["text_plain"], parsed["text_html"])
+    msg = GmailMessage(org_id=account.org_id, account_id=account.id, gmail_message_id=mid,
+                       gmail_thread_id=parsed["thread_id"] or mid, sender=parsed["sender"][:500],
+                       subject=parsed["subject"], received_at=parsed["received_at"], label_ids=parsed["label_ids"],
+                       body_text=body, status="RECEIVED")
+    try:
+        with db.begin_nested():
+            db.add(msg)
+            db.flush()
+    except IntegrityError:
+        return  # concurrent worker already stored it
+    for a in parsed["attachments"]:
+        _store_attachment(db, client, account, msg, mid, a)
+    enqueue(db, "process_message", {"message_id": str(msg.id)}, org_id=account.org_id, dedupe_key=f"msg:{msg.id}")
+    stats["new"] += 1
 
 
 def _store_attachment(db, client, account, msg, mid, a) -> None:
@@ -308,8 +351,8 @@ def _store_attachment(db, client, account, msg, mid, a) -> None:
         row.sha256 = sha256(data)
         row.storage_key = make_storage_key(account.org_id, msg.id, filename)
         get_storage().put(row.storage_key, data)
-    except GmailAuthRevoked:
-        raise
+    except (GmailAuthRevoked, GmailRateLimited):
+        raise  # rate limit: the whole message is fetched again on the next run
     except Exception as e:
         row.extraction_status, row.extraction_error = "FAILED", f"download failed: {e}"[:500]
     db.flush()

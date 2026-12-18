@@ -502,3 +502,63 @@ def test_secrets_encrypted_roundtrip():
 def test_equipment_wording_from_real_emails(text, expected):
     from app.services.truckstop.mapping import map_equipment, merged_mapping
     assert map_equipment(text, merged_mapping({})) == expected
+
+
+def test_gmail_sync_without_read_permission_says_so(org):
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount, Notification
+    from app.services.gmail import service as g
+    from sqlalchemy import select
+    with session_scope() as db:  # signed in with Google but left "read your email" unticked
+        db.get(ConnectedEmailAccount, org["account_id"]).scopes = "openid https://www.googleapis.com/auth/userinfo.email"
+    with session_scope() as db:
+        a = db.get(ConnectedEmailAccount, org["account_id"])
+        assert g.sync_account(db, a, FakeGmail([gmail_msg()]))["listed"] == 0
+        assert a.status == "ERROR" and "tick" in a.last_error
+        db.flush()
+        assert db.scalar(select(Notification).where(Notification.title.like("%not readable%")))
+
+
+def test_gmail_quota_keeps_what_was_fetched_and_carries_on(org, monkeypatch):
+    """Google's per-minute quota hit halfway through a first sync: what was fetched is kept, the rest comes next run."""
+    from sqlalchemy import func, select
+    from app.db import session_scope
+    from app.models import ConnectedEmailAccount, GmailMessage, GmailSyncState
+    from app.services.gmail import service as g
+    from app.services.gmail.client import GmailRateLimited
+    msgs = [gmail_msg(f"m{i}") for i in range(5)]
+    for i, m in enumerate(msgs):
+        m["internalDate"] = str(int(m["internalDate"]) - (5 - i) * 60000)
+    msgs.reverse()  # Gmail lists newest first
+
+    class Limited(FakeGmail):
+        calls = 0
+
+        def get_message(self, mid):
+            Limited.calls += 1
+            if Limited.calls == 3:
+                raise GmailRateLimited("Gmail rate limit 403")
+            return super().get_message(mid)
+    fake = Limited(msgs)
+    count = lambda db: db.scalar(select(func.count()).select_from(GmailMessage))
+    with session_scope() as db:
+        stats = g.sync_account(db, db.get(ConnectedEmailAccount, org["account_id"]), fake)
+        assert stats.get("rate_limited") and stats.get("more")
+    with session_scope() as db:
+        assert count(db) == 2  # the two oldest kept, not thrown away
+        assert db.scalar(select(GmailSyncState)).next_sync_at > g.utcnow()
+    with session_scope() as db:
+        g.sync_account(db, db.get(ConnectedEmailAccount, org["account_id"]), fake)
+    with session_scope() as db:
+        assert count(db) == 5
+    monkeypatch.setattr(g, "MAX_FETCH_PER_SYNC", 2)  # a big backlog comes in slices, each one kept
+    more = [gmail_msg(f"n{i}") for i in range(5)]
+    fake2 = FakeGmail(msgs + more)
+    runs = 0
+    while True:
+        runs += 1
+        with session_scope() as db:
+            if not g.sync_account(db, db.get(ConnectedEmailAccount, org["account_id"]), fake2).get("more"):
+                break
+    with session_scope() as db:
+        assert count(db) == 10 and runs == 3
