@@ -38,10 +38,8 @@ DEFAULT_MAPPING = {
 }
 
 def series_number(series: int, n: int) -> str:
-    """Always four digits: a one-digit series keeps three digits of the counter (series 1 -> 1318), a two-digit agent
-    code keeps two (code 22 -> 2218). The counter part repeats after 999 / 99; the daily clear keeps that safe."""
-    if series >= 10:
-        return f"{series}{n % 100:02d}"
+    """Agent code + three digits of the person's counter: code 22 -> 22001 ... 22999 (1,000 numbers a day each; the
+    3:30 PM clear starts the counter over). A one-digit series gives four digits (series 1 -> 1318)."""
     return f"{series}{n % 1000:03d}"
 
 

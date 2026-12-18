@@ -84,7 +84,7 @@ def schedule_due(db: Session, now: datetime | None = None) -> int:
         tidied = db.execute(update(Load).where(Load.org_id == row.org_id, Load.archived_at.is_(None),
                                                Load.status.in_([S.IGNORED, S.DUPLICATE_DETECTED]), Load.updated_at < cut)
                             .values(archived_at=now).execution_options(synchronize_session=False)).rowcount
-        # the board is cleared, so everyone's numbers start over tomorrow: Chris 2201, Ben 1101 ...
+        # the board is cleared, so everyone's numbers start over tomorrow: Chris 22001, Ben 11001 ...
         db.execute(update(OrganizationMember).where(OrganizationMember.org_id == row.org_id).values(load_seq=0)
                    .execution_options(synchronize_session=False))
         log_activity(db, row.org_id, "daily_clear_started", "rules", None,

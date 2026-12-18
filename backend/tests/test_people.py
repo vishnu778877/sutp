@@ -133,9 +133,9 @@ def test_google_sign_in_of_a_new_person_joins_the_company_held(monkeypatch):
 
 
 def test_agent_codes_give_four_digit_numbers(mock_ts):
-    """Two-digit agent codes (Ben 11, Chris 22 ...): code + two digits of the person's counter, still four digits."""
+    """Two-digit agent codes (Ben 11, Chris 22 ...): code + three digits of the person's counter (22001, 22002 ...)."""
     from app.services.truckstop.mapping import series_number
-    assert (series_number(22, 1), series_number(22, 2355), series_number(1, 7), series_number(11, 100)) == ("2201", "2255", "1007", "1100")
+    assert (series_number(22, 1), series_number(22, 2355), series_number(1, 7), series_number(11, 100)) == ("22001", "22355", "1007", "11100")
     c = _company()
     assert client.patch(f"/api/users/{c['chris']['id']}", headers=c["ch"], json={"series": 22}).status_code == 200
     r = client.patch(f"/api/users/{c['ben']['id']}", headers=c["ch"], json={"series": 22, "auto_post": True})
@@ -144,6 +144,20 @@ def test_agent_codes_give_four_digit_numbers(mock_ts):
     assert client.patch(f"/api/users/{c['ben']['id']}", headers=c["ch"], json={"series": 11}).json()["series"] == 11
     a = _load_from(c, c["chris"], "REF-A", "m1")
     assert status_of(a) == S.POSTED_SUCCESSFULLY
-    assert {v["loadNumber"] for v in mock_ts.loads.values()} == {"2201"}
+    assert {v["loadNumber"] for v in mock_ts.loads.values()} == {"22001"}
     # the next new person gets the next free code in the pattern
     assert client.post("/api/users", headers=c["owner"], json={"email": "kent@co.example.com", "role": "member"}).json()["series"] == 33
+
+
+def test_a_live_load_keeps_the_number_it_was_posted_with(mock_ts):
+    from app.models import TruckstopPostedLoad
+    from app.services.truckstop.numbers import load_number
+    c = _company()
+    client.patch(f"/api/users/{c['chris']['id']}", headers=c["ch"], json={"series": 22})
+    a = _load_from(c, c["chris"], "REF-A", "m1")
+    with session_scope() as db:
+        row = db.scalar(select(TruckstopPostedLoad).where(TruckstopPostedLoad.load_id == a))
+        assert row.payload["loadNumber"] == "22001"
+        row.payload = {**row.payload, "loadNumber": "2201"}  # posted under the old four-digit format
+    with session_scope() as db:
+        assert load_number(db, db.get(Load, a)) == "2201"  # a rate update or search keeps using it

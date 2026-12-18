@@ -1,7 +1,7 @@
-"""The loadNumber sent to Truckstop: the load owner's agent code + their counter, always four digits (Chris, code 22: 2201, 2202 ...), or, for a
+"""The loadNumber sent to Truckstop: the load owner's agent code + their counter, (Chris, code 22: 22001, 22002 ...), or, for a
 load without an owner, the organization's settings (mapping.truckstop_load_number)."""
 from sqlalchemy import select
-from ...models import Organization, OrganizationMember, TruckstopIntegration
+from ...models import Organization, OrganizationMember, TruckstopIntegration, TruckstopPostedLoad
 from .mapping import series_number, truckstop_load_number
 
 
@@ -24,6 +24,11 @@ def number_for(load, mapping_cfg: dict | None, org_series: int | None, people: d
 
 
 def load_number(db, load, mapping_cfg: dict | None = None) -> str:
+    """A load live on Truckstop keeps the number it was posted with (updates never renumber it); otherwise its number."""
+    posted = db.scalar(select(TruckstopPostedLoad.payload).where(TruckstopPostedLoad.load_id == load.id,
+                                                                 TruckstopPostedLoad.deleted_at.is_(None)))
+    if posted and posted.get("loadNumber"):
+        return str(posted["loadNumber"])
     if mapping_cfg is None:
         integ = db.scalar(select(TruckstopIntegration).where(TruckstopIntegration.org_id == load.org_id))
         mapping_cfg = integ.mapping_config if integ else None

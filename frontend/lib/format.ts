@@ -43,7 +43,7 @@ export function timeAgo(s: string | null | undefined): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-/** How a person's Truckstop numbers look: code 22 -> "22xx", series 1 -> "1xxx" (always four digits). */
+/** How a person's Truckstop numbers look: code 22 -> "22xxx" (22001 ... 22999), series 1 -> "1xxx". */
 export function seriesMask(series: number): string {
-  return series >= 10 ? `${series}xx` : `${series}xxx`;
+  return `${series}xxx`;
 }
