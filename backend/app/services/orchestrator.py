@@ -131,6 +131,7 @@ def process_message(db: Session, message_id) -> dict:
         ext, eres, dropped = ai.extract_loads(llm, subject=msg.subject, sender=msg.sender, received=received,
                                               docs=docs[:1] + subj + docs[1:])
         ai.share_email_wide_values(ext)
+        ai.merge_pickup_window(ext, docs[:1] + subj + docs[1:])
     _log_ai_fallback(db, msg, llm)
     used_cfg = getattr(llm, "last_cfg", llm_cfg)  # the provider that really answered (differs from llm_cfg after a fallback)
     created = []

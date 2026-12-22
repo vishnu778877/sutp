@@ -617,3 +617,36 @@ def test_jobs_run_first_come_first_served_one_email_at_a_time(org):
         while (j := claim(db)) is not None:
             order.append(j.payload.get("message_id") or j.payload.get("load_id"))
     assert order == ["load-b", "load-a", "email-1", "email-2"]
+
+
+def test_pickup_window_posts_its_start_or_today_while_open(monkeypatch):
+    from datetime import date
+    from app import timeutil
+    from app.services.normalization import norm_date
+    monkeypatch.setattr(timeutil, "business_today", lambda: date(2026, 12, 22))
+    ref = date(2026, 12, 22)
+    assert norm_date("12/17/2026 00:00 - 12/24/2026 00:00", ref) == "2026-12-22"   # open now: today
+    assert norm_date("12/21/2026 00:00 - 01/08/2027 00:00", ref) == "2026-12-22"
+    assert norm_date("12/28/2026 00:00 - 01/02/2027 00:00", ref) == "2026-12-28"   # not open yet: its first day
+    assert norm_date("12/10/2026 00:00 - 12/15/2026 00:00", ref) == "2026-12-10"   # closed: start (flagged as past)
+    assert norm_date("12/23/2026", ref) == "2026-12-23"
+
+
+def test_portal_pickup_window_becomes_one_candidate():
+    from app.services import ai
+    body = ("Stop Order: 1\nPickup Window Start: 12/17/2026 00:00\nPickup Window End: 12/28/2026 00:00\n"
+            "Origin City/State/Zip: PLAIN DEALING/LA/71064\n")
+    two = ai.Extraction(loads=[ai.ExtractedLoad(fields={"pickup_date": [
+        ai.Candidate(value="2026-12-17", confidence=0.95, source="email_body", evidence="Pickup Window Start: 12/17/2026 00:00"),
+        ai.Candidate(value="2026-12-28", confidence=0.95, source="email_body", evidence="Pickup Window End: 12/28/2026 00:00")]})])
+    start_only = ai.Extraction(loads=[ai.ExtractedLoad(fields={"pickup_date": [
+        ai.Candidate(value="2026-12-17", confidence=0.95, source="email_body", evidence="Pickup Window Start: 12/17/2026 00:00")]})])
+    plain = ai.Extraction(loads=[ai.ExtractedLoad(fields={"pickup_date": [
+        ai.Candidate(value="12/23", confidence=0.95, source="email_body", evidence="PU 12/23")]})])
+    docs = [{"id": "email_body", "text": body}]
+    for ext in (two, start_only, plain):
+        ai.merge_pickup_window(ext, docs)
+    for ext in (two, start_only):
+        (c,) = ext.loads[0].fields["pickup_date"]
+        assert c.value == "12/17/2026 00:00 - 12/28/2026 00:00" and c.evidence.startswith("Pickup Window Start")
+    assert plain.loads[0].fields["pickup_date"][0].value == "12/23"

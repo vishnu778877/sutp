@@ -541,7 +541,7 @@ def rules_put(body: dict, ctx: Ctx = Depends(admin_ctx), db: Session = Depends(g
     from ..fields import FIELD_KEYS
     # policy/processing are saved only via /api/policy, /api/processing; the clear's state only by the scheduler
     body = {k: v for k, v in body.items() if k not in ("policy", "processing", "daily_clear_last_cutoff",
-                                                       "dashboard_since", "ai_prices")}
+                                                       "dashboard_since", "ai_prices", "ai_outage")}
     bad = set(body) - set(DEFAULT_RULES)
     if bad:
         raise HTTPException(422, f"unknown rule keys: {sorted(bad)}")

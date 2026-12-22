@@ -163,6 +163,7 @@ def norm_int(v):
 _RELATIVE_DAY = re.compile(r"(?:pick\s*up\s+|pu\s+)?(today|tonight|asap|now|ready(?:\s+now|\s+today)?|tomorrow|tmrw|tmr)[.!]*")
 
 
+_RANGE = re.compile(r"\s+(?:-|–|—|to|thru|through|until)\s+", re.I)  # "A - B": a date window
 _WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 _WEEKDAY = re.compile(r"\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
                       r"|sun(?:day)?)\b\.?", re.I)
@@ -184,6 +185,14 @@ def norm_date(v, ref: date | None = None) -> str | None:
             if d:
                 return d
         return None
+    win = _RANGE.split(s.strip(), maxsplit=1)
+    if len(win) == 2:  # a pickup window "12/17/2026 00:00 - 12/24/2026 00:00" (shipper portals, bid boards)
+        a, b = norm_date(win[0], ref), norm_date(win[1], ref)
+        if a and b and b >= a:
+            today = business_today().isoformat()
+            # not open yet: its first day; open now: today (the truck can load today); already closed: its first day
+            # (then flagged as a pickup in the past)
+            return a if a >= today else (today if b >= today else a)
     if re.fullmatch(r"(?:pu\s+|pick\s*up\s+)?(?:by\s+)?(?:the\s+)?(?:end\s+of\s+(?:the\s+)?week|eow)[.!]*", low):
         return (ref + timedelta(days=(4 - ref.weekday()) % 7)).isoformat()  # "PU by end of week": that Friday
     rel = _RELATIVE_DAY.fullmatch(low)

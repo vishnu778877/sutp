@@ -184,4 +184,5 @@ export interface LoadPolicyView {
   internal_payload: Record<string, unknown> | null; public_payload: Record<string, unknown> | null;
 }export interface ProcessingState {
   paused: boolean; paused_at: string | null; paused_by: string | null; resume_from: string | null; waiting_emails: number;
+  ai_outage?: { kind: string; since: string; detail?: string } | null;
 }

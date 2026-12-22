@@ -90,7 +90,8 @@ Rules:
   Copy the shorthand exactly as written ("T", "TRPS", "W/T", "FT", "8 STRAPS"); "FT" / "F/T" / "FB-T" in the equipment
   means a flatbed WITH tarps (equipment_type = the trailer, requirement = tarps).
 - pickup_date: copy relative dates as written ("today", "tomorrow", "Ready" / "Ready now" = ready to load now, "week of the
-  14th"); they are resolved against the email date. Never invent a date that is not written.
+  14th"); they are resolved against the email date. Never invent a date that is not written. A pickup WINDOW (a start and
+  an end date, e.g. "Pickup Window Start" / "Pickup Window End") is ONE pickup_date candidate written "START - END".
 - Pickup = origin, delivery = destination. Quoted/forwarded earlier messages still count as sources but prefer the newest message's values.
 - Spot-rate, bid or quote-request LISTS from a shipper's system (e.g. "Spot Rate Load Board Requests" with "TL Rate",
   "Counter Offer", "Closing Date" columns) ARE load lists: every row with an origin and a destination is a load that needs
@@ -296,6 +297,37 @@ def share_email_wide_values(ext: Extraction) -> None:
         c = have[0].fields[key][0]
         for ld in missing:
             ld.fields[key] = [Candidate(value=c.value, confidence=min(c.confidence, 0.8), source=c.source, evidence=c.evidence)]
+
+
+_WIN_START = re.compile(r"(?:pick\s*-?\s*up|pu)\s*window\s*start\s*:?[ \t]*([^\n\r]*)", re.I)
+_WIN_END = re.compile(r"(?:pick\s*-?\s*up|pu)\s*window\s*end\s*:?[ \t]*([^\n\r]*)", re.I)
+
+
+def merge_pickup_window(ext: Extraction, docs: list[dict]) -> None:
+    """Shipper portals (Princeton TMX "Bidding opened" alerts) give a pickup WINDOW: "Pickup Window Start: 12/17/2026 00:00"
+    and "Pickup Window End: 12/24/2026 00:00". The model returns either two pickup dates (a conflict a person had to settle),
+    only the start (already in the past, so the load was held), or "start - end". Make it one candidate "START - END";
+    norm_date then posts the start, or today while the window is open."""
+    texts = {d["id"]: d.get("text") or "" for d in docs}
+    for ld in ext.loads:
+        cands = ld.fields.get("pickup_date") or []
+        start = next((c for c in cands if _WIN_START.search(c.evidence or "")), None)
+        if start is None:
+            continue
+        s_val = _WIN_START.search(start.evidence).group(1).strip()
+        end_ev = next((m for c in cands if (m := _WIN_END.search(c.evidence or ""))), None)
+        e_val = end_ev.group(1).strip() if end_ev else ""
+        if not e_val:  # the model left the end out: take the first "Window End" after this start in the email itself
+            src = texts.get(start.source, "")
+            for ms in _WIN_START.finditer(src):
+                if ms.group(1).strip() == s_val:
+                    me = _WIN_END.search(src, ms.end())
+                    e_val = me.group(1).strip() if me else ""
+                    break
+        if not s_val or not e_val:
+            continue
+        ld.fields["pickup_date"] = [Candidate(value=f"{s_val} - {e_val}", confidence=start.confidence, source=start.source,
+                                              evidence=start.evidence)]
 
 
 def _call_validated(llm: LLMClient, system: str, user: str, model: type[BaseModel]):

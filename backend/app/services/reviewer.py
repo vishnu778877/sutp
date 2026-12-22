@@ -42,7 +42,9 @@ carriers will book it. Check the EXTRACTED LOAD against the source documents and
 Check especially:
 - every value is supported by the documents (no invented values); pickup = origin, delivery = destination (not swapped)
 - weight unit: the extracted weight is in POUNDS; kg or tons in the source must have been converted (1 kg = 2.20462 lbs)
-- dates: right month/day/year; pickup date is the pickup, not the delivery or the email date
+- dates: right month/day/year; pickup date is the pickup, not the delivery or the email date. A pickup WINDOW ("Pickup
+  Window Start" / "Pickup Window End") is posted as its start date, or as today's date while the window is open (started
+  but not ended): that is correct, not a problem
 - rate: right amount, and flat vs per-mile not mixed up; rate belongs to this load
 - truck count, equipment type, and special requirements (TWIC, tarps, hazmat, temperature) match the source
 - in an email with several loads: every value comes from THIS load's row/section, not from another load
@@ -112,7 +114,9 @@ def review_load(db: Session, load: Load, llm, llm_cfg=None) -> tuple[list[dict],
     labelled = {f"{k} ({FIELD_BY_KEY[k].label})" if k in FIELD_BY_KEY else k: v for k, v in flat.items()}
     docs = _docs(msg)
     user = ai._build_user(msg.subject, msg.sender, msg.received_at.isoformat(), docs)
-    user += (f"\n\nEXTRACTED LOAD (load {load.load_index + 1} of {total} found in this email; weight in lbs, dates ISO):\n"
+    from ..timeutil import business_today
+    user += (f"\n\nTODAY (business date): {business_today().isoformat()}"
+             f"\n\nEXTRACTED LOAD (load {load.load_index + 1} of {total} found in this email; weight in lbs, dates ISO):\n"
              + json.dumps(labelled, default=str, indent=1))
     rule_set = {k: m for k, m in field_meta(db, load).items()
                 if m.get("source") in RULE_SOURCES and k in flat}  # values our own rules (or a person) chose

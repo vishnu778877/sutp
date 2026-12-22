@@ -7,7 +7,7 @@ from sqlalchemy import select
 from .config import get_settings
 from .db import session_scope
 from .models import ConnectedEmailAccount, GmailMessage, utcnow
-from .services import jobs
+from .services import ai_status, jobs
 from .services import orchestrator as orch
 from .services.activity import notify, log_activity
 from .services.gmail import service as gmail
@@ -48,10 +48,15 @@ def handle_job(db, job) -> None:
             with session_scope() as s:
                 msg = s.get(GmailMessage, p["message_id"])
                 if msg is not None:
-                    notify(s, msg.org_id, "integration", "AI provider busy - emails are queued",
-                           f"The AI provider is rate-limited or unavailable ({str(e)[:160]}). Waiting emails are retried "
-                           "automatically; nothing is lost.", dedupe_key="ai_busy")
+                    if ai_status.is_credit_error(e):  # out of credit: red banner + "top it up" notice, not "busy"
+                        ai_status.mark_out_of_credit(s, msg.org_id, e)
+                    else:
+                        notify(s, msg.org_id, "integration", "AI provider busy - emails are queued",
+                               f"The AI provider is rate-limited or unavailable ({str(e)[:160]}). Waiting emails are retried "
+                               "automatically; nothing is lost.", dedupe_key="ai_busy")
             raise orch.JobDeferred(random.uniform(60, 180), f"AI provider busy: {e}"[:400])
+        if job.org_id is not None:
+            ai_status.clear_if_set(db, job.org_id)  # the AI answered: an "out of credit" banner goes away
     elif t == "validate_load":
         try:
             orch.validate_and_route(db, p["load_id"])
@@ -60,6 +65,9 @@ def handle_job(db, job) -> None:
                 raise
             # the AI review agent is rate-limited: the load waits (unposted) and is re-checked later, no attempt used up
             db.rollback()
+            if ai_status.is_credit_error(e) and job.org_id is not None:
+                with session_scope() as s:
+                    ai_status.mark_out_of_credit(s, job.org_id, e)
             raise orch.JobDeferred(random.uniform(60, 180), f"AI reviewer busy: {e}"[:400])
         db.commit()
         from .models import Load

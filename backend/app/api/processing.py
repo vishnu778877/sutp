@@ -12,9 +12,12 @@ router = APIRouter(tags=["processing"])
 
 
 def _view(db, org_id) -> dict:
-    st = svc.get_state(db, org_id)
+    from ..services.rules import get_rules
+    rules = get_rules(db, org_id)
+    st = svc.state_from_rules(rules)
     return {"paused": st["paused"], "paused_at": st["paused_at"], "paused_by": st["paused_by"],
-            "resume_from": st["resume_from"], "waiting_emails": svc.waiting(db, org_id)}
+            "resume_from": st["resume_from"], "waiting_emails": svc.waiting(db, org_id),
+            "ai_outage": rules.get("ai_outage") or None}
 
 
 @router.get("/processing")

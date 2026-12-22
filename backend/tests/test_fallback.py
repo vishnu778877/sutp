@@ -231,3 +231,35 @@ def test_busy_ai_postpones_email_without_using_an_attempt(org, monkeypatch, err,
             assert msg.status == "RECEIVED" and len(notes) == 1
         else:  # a real configuration error still counts as a failed attempt
             assert job.attempts == 1 and not notes
+
+
+def test_ai_out_of_credit_shows_a_banner_until_the_ai_answers_again(org, monkeypatch):
+    from app import worker
+    from app.models import BackgroundJob, Notification
+    from app.services.jobs import enqueue
+    from app.services.rules import get_rules
+
+    class Broke:
+        def generate_json(self, *a, **k):
+            raise LLMError('gemini HTTP 402: {"error": {"code": 402, "message": "Your prepayment credits are depleted."}}')
+
+    monkeypatch.setattr(orch, "active_llm", lambda db, org_id: (Broke(), SimpleNamespace(provider="p", model="m")))
+    mids = [add_message(org, body_for_complete(), mid=f"m{i}", thread=f"t{i}") for i in range(2)]
+    with session_scope() as db:
+        for mid in mids:
+            enqueue(db, "process_message", {"message_id": str(mid)}, org_id=org["org_id"], dedupe_key=f"msg:{mid}")
+    assert worker.run_one() and worker.run_one()
+    with session_scope() as db:
+        outage = get_rules(db, org["org_id"])["ai_outage"]
+        assert outage and outage["kind"] == "credit" and outage["since"]
+        notes = db.scalars(select(Notification).where(Notification.title.like("AI credit ran out%"))).all()
+        assert len(notes) == 1  # one notice, not one per email
+        assert not db.scalars(select(Notification).where(Notification.title.like("AI provider busy%"))).all()
+        for job in db.scalars(select(BackgroundJob)):
+            assert job.status == "PENDING" and job.attempts == 0  # nothing lost: the emails wait
+            job.run_at = job.created_at
+    monkeypatch.setattr(orch, "process_message", lambda db, mid: {"classification": "NON_LOAD_EMAIL", "loads": 0})
+    assert worker.run_one()
+    with session_scope() as db:
+        assert get_rules(db, org["org_id"])["ai_outage"] is None
+        assert db.scalar(select(ActivityLog).where(ActivityLog.action == "ai_credit_restored")) is not None

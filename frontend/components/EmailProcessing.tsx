@@ -129,6 +129,17 @@ export function PausedBanner() {
     const t = setInterval(load, 60000);
     return () => { alive = false; clearInterval(t); };
   }, []);
+  if (st?.ai_outage) {
+    return (
+      <div className="border-b border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900 sm:px-6">
+        <span className="font-semibold">The AI account is out of credit</span>
+        {st.ai_outage.since ? ` since ${fmtDate(st.ai_outage.since)}` : ""}: emails are waiting and no loads are being
+        posted. Top it up in Google AI Studio (Billing) at{" "}
+        <a href="https://aistudio.google.com/" target="_blank" rel="noreferrer" className="font-medium underline">aistudio.google.com</a>
+        {" "}- waiting emails then process on their own.
+      </div>
+    );
+  }
   if (!st?.paused) return null;
   return (
     <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900 sm:px-6">
