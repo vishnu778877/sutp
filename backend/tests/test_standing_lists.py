@@ -142,3 +142,23 @@ def test_search_understands_the_number_carriers_read_on_truckstop():
     assert internal_id_from_search("ld984") == "LD-000984"
     assert internal_id_from_search(" LD-984 ") == "LD-000984"
     assert internal_id_from_search("Houston") is None
+
+
+def test_a_list_resent_the_next_day_is_not_held_by_yesterdays_unposted_copy(org, mock_ts):
+    from datetime import datetime, timezone
+    from app.services.rules import save_rules
+    _customer(org)
+    d = future(2)
+    body = LIST.format(d=d)
+    (a,) = _send(org, "m1", [_row(body, date=d)], body)
+    with session_scope() as db:  # yesterday's copy never got posted: it is still waiting in review
+        db.get(Load, a).status = S.NEEDS_HUMAN_REVIEW
+        save_rules(db, org["org_id"], {"daily_clear": {"enabled": False}})
+    (b,) = _send(org, "m2", [_row(body, date=d)], body)
+    assert status_of(b) == S.DUPLICATE_DETECTED  # same day, no clear: still caught as a re-send
+    with session_scope() as db:  # the 3:30 clear ran after both: today's re-send is a fresh load
+        db.get(Load, b).status = S.NEEDS_HUMAN_REVIEW
+        save_rules(db, org["org_id"], {"daily_clear": {"enabled": True},
+                                       "daily_clear_last_cutoff": datetime.now(timezone.utc).isoformat()})
+    (c,) = _send(org, "m3", [_row(body, date=d)], body)
+    assert status_of(c) == S.POSTED_SUCCESSFULLY, issues_of(c)

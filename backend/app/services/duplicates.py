@@ -94,6 +94,21 @@ def _weight_close(a, b) -> bool:
     return abs(a - b) <= WEIGHT_TOLERANCE * max(a, b, 1.0)
 
 
+def _last_clear(rules: dict):
+    """When the end-of-day clear last ran (it is on), else None."""
+    if not (rules.get("daily_clear") or {}).get("enabled"):
+        return None
+    v = rules.get("daily_clear_last_cutoff")
+    if not v:
+        return None
+    from datetime import datetime, timezone
+    try:
+        d = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
 def check_duplicate(db: Session, load: Load, rules: dict) -> DuplicateResult:
     cfg = rules.get("duplicate_detection", {})
     if not cfg.get("enabled", True):
@@ -103,6 +118,11 @@ def check_duplicate(db: Session, load: Load, rules: dict) -> DuplicateResult:
     orgs = sharing_orgs(db, load.org_id)
     base = select(Load).where(Load.org_id.in_(orgs), Load.id != load.id, Load.status.in_(LIVE_STATUSES),
                               Load.created_at <= load.created_at)
+    since = _last_clear(rules)
+    if since is not None:
+        # the end-of-day clear took everything off Truckstop: a load from an earlier day still sitting unposted in review
+        # is stale, and must not hold today's fresh copy of the same list as "possible duplicate"
+        base = base.where(Load.created_at >= since)
     today = business_today()
     if fp:
         for other in db.scalars(base.where(Load.fingerprint == fp).order_by(Load.created_at).limit(10)):
