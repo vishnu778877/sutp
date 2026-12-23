@@ -161,3 +161,24 @@ def test_a_live_load_keeps_the_number_it_was_posted_with(mock_ts):
         row.payload = {**row.payload, "loadNumber": "2201"}  # posted under the old four-digit format
     with session_scope() as db:
         assert load_number(db, db.get(Load, a)) == "2201"  # a rate update or search keeps using it
+
+
+def test_any_agent_can_look_up_anyones_load_but_only_what_a_carrier_may_hear(mock_ts):
+    c = _company()
+    a = _load_from(c, c["chris"], "REF123", "m1")  # Chris's load; Ben takes the carrier's call
+    assert status_of(a) == S.POSTED_SUCCESSFULLY
+    with session_scope() as db:
+        city = db.get(Load, a).stops[0].city
+    for q in ("1001", "ref12", city[:5]):
+        items = client.get("/api/loads/lookup", headers=c["bh"], params={"q": q}).json()["items"]
+        assert len(items) == 1, q
+        (it,) = items
+        assert it["truckstop_number"] == "1001" and it["on_truckstop"] and not it["mine"] and it["owner"]
+        assert it["id"] is None  # Ben cannot open (or edit) Chris's load, only read the card
+        assert it["posted_rate"] is not None and it["origin"] and it["pickup_date"]
+        assert not {"customer_rate", "rate", "sender", "email_subject", "email"} & set(it)  # never the customer side
+    assert client.get("/api/loads/lookup", headers=c["bh"], params={"q": "1"}).json()["items"] == []  # 2+ characters
+    assert client.get("/api/loads/lookup", headers=c["ch"], params={"q": "1001"}).json()["items"][0]["id"] == str(a)
+    with session_scope() as db:  # ignored loads are not offered
+        db.get(Load, a).status = S.IGNORED
+    assert client.get("/api/loads/lookup", headers=c["bh"], params={"q": "1001"}).json()["items"] == []

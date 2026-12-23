@@ -161,6 +161,54 @@ def list_loads(statuses: str = "", q: str = "", sort: str = "received_at", order
     return {"items": items_for(db, loads), "total": total, "page": page, "page_size": page_size}
 
 
+LOOKUP_STATUSES = [S.POSTED_SUCCESSFULLY, S.READY_TO_POST, S.POSTING_IN_PROGRESS, S.RETRY_PENDING, S.POSTING_FAILED,
+                   S.NEEDS_HUMAN_REVIEW, S.VALIDATION_IN_PROGRESS, S.EXTRACTION_COMPLETED]
+
+
+@router.get("/loads/lookup")
+def lookup_loads(q: str = "", ctx: Ctx = Depends(current_ctx), db: Session = Depends(get_db)):
+    """Find ANY agent's load (Kent takes a carrier's call about Roy's load): by the number on Truckstop (66483), the
+    customer's reference, or the origin/destination city. Read only, and only what a carrier may be told: route, dates,
+    truck, weight, the rate posted on Truckstop and whose load it is. Never the customer, the email, the customer's
+    rate or contacts. Ignored and duplicate loads are left out; at most 25 matches, live ones first."""
+    from sqlalchemy.orm import aliased
+    q = q.strip()
+    if len(q) < 2:
+        return {"items": []}
+    P, D = aliased(LoadStop), aliased(LoadStop)
+    like = f"%{q}%"
+    posted_q = select(TruckstopPostedLoad.load_id).where(TruckstopPostedLoad.payload["loadNumber"].astext.ilike(like))
+    conds = [Load.customer_load_reference.ilike(like), P.city.ilike(like), D.city.ilike(like), Load.id.in_(posted_q)]
+    own = internal_id_from_search(q)
+    if own:
+        conds.append(Load.internal_load_id == own)
+    if re.fullmatch(r"[A-Za-z]{2}", q):  # "TX": the state too
+        conds += [P.state.ilike(q), D.state.ilike(q)]
+    live = Load.status == S.POSTED_SUCCESSFULLY
+    stmt = (select(Load).outerjoin(P, (P.load_id == Load.id) & (P.stop_type == "pickup"))
+            .outerjoin(D, (D.load_id == Load.id) & (D.stop_type == "delivery"))
+            .where(Load.org_id == ctx.org_id, Load.status.in_(LOOKUP_STATUSES), Load.archived_at.is_(None), or_(*conds))
+            .order_by(live.desc(), Load.created_at.desc()).limit(25))
+    loads = list(db.scalars(stmt).unique())
+    if not loads:
+        return {"items": []}
+    out = []
+    for l, it in zip(loads, items_for(db, loads)):
+        p, d = _pickup(l), _delivery(l)
+        out.append({
+            "truckstop_number": it["truckstop_number"], "owner": it["owner"], "mine": l.owner_user_id == ctx.user.id,
+            "customer_reference": l.customer_load_reference, "on_truckstop": l.status == S.POSTED_SUCCESSFULLY,
+            "status": l.status, "origin": it["origin"], "origin_zip": p.zip if p else None,
+            "destination": it["destination"], "destination_zip": d.zip if d else None,
+            "pickup_date": p.stop_date if p else None, "delivery_date": d.stop_date if d else None,
+            "equipment": l.equipment_type, "requirements": l.equipment_requirements, "weight": it["weight"],
+            "length": float(l.dimensions.length) if l.dimensions and l.dimensions.length is not None else None,
+            "commodity": l.commodity, "posted_rate": it["posted_rate"],
+            "id": str(l.id) if (ctx.sees_all or l.owner_user_id == ctx.user.id) else None,  # open the full load: own only
+        })
+    return {"items": out}
+
+
 def internal_id_from_search(q: str) -> str | None:
     """'B4B4-LD-000984' / 'LD-984' / 'ld984' -> 'LD-000984'. Short Truckstop numbers (1984) are found through the
     posted payload's loadNumber instead."""

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity, AlertOctagon, Bell, CheckCircle2, ChevronDown, Eye, LayoutDashboard, LogOut, Loader,
-  DollarSign, Mail, Menu, Package, Settings, ShieldCheck, SlidersHorizontal, Truck, Users, X,
+  DollarSign, Mail, Menu, Package, Search, Settings, ShieldCheck, SlidersHorizontal, Truck, Users, X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
@@ -16,6 +16,7 @@ import { PausedBanner } from "@/components/EmailProcessing";
 const nav = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/loads", label: "All Loads", icon: Package },
+  { href: "/find", label: "Find a Load", icon: Search },
   { href: "/posted", label: "Successfully Posted", icon: CheckCircle2 },
   { href: "/review", label: "Needs Human Review", icon: Eye },
   { href: "/processing", label: "Processing", icon: Loader },
